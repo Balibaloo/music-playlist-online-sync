@@ -369,6 +369,27 @@ pub fn fetch_provider_synced_event_ids(
     Ok(out)
 }
 
+/// Ids of the playlist's queued events that `provider` still has to apply:
+/// not globally synced and not recorded as applied by this provider.
+pub fn fetch_pending_event_ids_for_provider(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT q.id FROM event_queue q \
+         WHERE q.playlist_name = ?2 AND q.is_synced = 0 \
+           AND NOT EXISTS (SELECT 1 FROM event_provider_sync s \
+                           WHERE s.event_id = q.id AND s.provider_name = ?1)",
+    )?;
+    let rows = stmt.query_map(params![provider, playlist_name], |r| r.get::<_, i64>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
+}
+
 /// Save raw credential JSON for a provider (provider = "spotify" or "tidal")
 
 /// Save raw credential JSON for a provider, with optional client_id/client_secret

@@ -157,3 +157,45 @@ async fn healthy_provider_applies_events_once_while_other_provider_auth_is_dead(
         .unwrap();
     assert_eq!(left, 0);
 }
+
+#[test]
+fn pending_events_are_read_per_provider_and_playlist() {
+    let td = tempdir().unwrap();
+    let mut conn = Connection::open(td.path().join("t.db")).unwrap();
+    db::run_migrations(&conn).unwrap();
+    db::enqueue_event(&conn, "P1", &EventAction::Add, Some("/a.flac"), None).unwrap();
+    db::enqueue_event(&conn, "P1", &EventAction::Add, Some("/b.flac"), None).unwrap();
+    db::enqueue_event(&conn, "P2", &EventAction::Add, Some("/c.flac"), None).unwrap();
+    let ids: Vec<i64> = {
+        let mut st = conn
+            .prepare("SELECT id FROM event_queue ORDER BY id")
+            .unwrap();
+        let v = st
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        v
+    };
+
+    let pending = |c: &Connection, prov: &str, pl: &str| {
+        let mut v: Vec<i64> = db::fetch_pending_event_ids_for_provider(c, prov, pl)
+            .unwrap()
+            .into_iter()
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(pending(&conn, "tidal", "P1"), vec![ids[0], ids[1]]);
+
+    // Another run finished the first event for tidal only.
+    db::mark_events_synced_for_provider(&mut conn, "tidal", &[ids[0]]).unwrap();
+    assert_eq!(pending(&conn, "tidal", "P1"), vec![ids[1]]);
+    assert_eq!(pending(&conn, "spotify", "P1"), vec![ids[0], ids[1]]);
+
+    // Globally synced events are pending for nobody.
+    db::mark_events_synced(&mut conn, &[ids[1]]).unwrap();
+    assert_eq!(pending(&conn, "tidal", "P1"), Vec::<i64>::new());
+    assert_eq!(pending(&conn, "spotify", "P1"), vec![ids[0]]);
+    assert_eq!(pending(&conn, "tidal", "P2"), vec![ids[2]]);
+}

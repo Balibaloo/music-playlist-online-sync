@@ -1070,14 +1070,51 @@ pub async fn run_worker_once(
                 continue;
             }
 
-            let pending: Vec<Event> = match provider_done.get(provider_name) {
-                Some(done) if !done.is_empty() => all_evs
-                    .iter()
-                    .filter(|ev| !done.contains(&ev.id))
-                    .cloned()
-                    .collect(),
-                _ => all_evs.clone(),
-            };
+            // Take the playlist lock BEFORE deciding what is pending, and read
+            // the completion state from the DB while holding it.  Runs overlap
+            // (timer worker, reconcile, watcher): deciding from a snapshot taken
+            // at startup let a second run repeat adds that the first run
+            // finished while this one was waiting.
+            let lock_acquired = tokio::task::spawn_blocking({
+                let pool = db_pool.clone();
+                let pl = playlist_name.clone();
+                let wid = worker_id.clone();
+                move || -> Result<bool, anyhow::Error> {
+                    let mut conn = pool.get()?;
+                    Ok(db::try_acquire_playlist_lock(&mut conn, &pl, &wid, 600)?)
+                }
+            })
+            .await??;
+
+            if !lock_acquired {
+                log::info!(
+                    "{} {} {} skipped: lock not acquired",
+                    log_run_tag(&worker_id),
+                    pl_tag,
+                    log_phase_tag("LOCK")
+                );
+                failed_providers.insert(provider_name.clone());
+                continue;
+            }
+
+            // Register this lock so the Ctrl-C handler can release it if needed.
+            active_locks.lock().unwrap().push(playlist_name.clone());
+
+            let still_pending = tokio::task::spawn_blocking({
+                let pool = db_pool.clone();
+                let prov = provider_name.clone();
+                let pl = playlist_name.clone();
+                move || -> Result<HashSet<i64>, anyhow::Error> {
+                    let conn = pool.get()?;
+                    db::fetch_pending_event_ids_for_provider(&conn, &prov, &pl)
+                }
+            })
+            .await??;
+            let pending: Vec<Event> = all_evs
+                .iter()
+                .filter(|ev| still_pending.contains(&ev.id))
+                .cloned()
+                .collect();
             if pending.is_empty() {
                 log::debug!(
                     "{} {} {} nothing pending for this provider (already applied)",
@@ -1085,6 +1122,8 @@ pub async fn run_worker_once(
                     pl_tag,
                     log_phase_tag("START")
                 );
+                active_locks.lock().unwrap().retain(|n| n != playlist_name);
+                release_lock_async(&db_pool, playlist_name, &worker_id).await;
                 continue;
             }
             let evs = &pending;
@@ -1140,32 +1179,6 @@ pub async fn run_worker_once(
                 log_phase_tag("START"),
                 evs.len()
             );
-
-            // Try acquire lock (TTL = 10 minutes default)
-            let lock_acquired = tokio::task::spawn_blocking({
-                let pool = db_pool.clone();
-                let pl = playlist_name.clone();
-                let wid = worker_id.clone();
-                move || -> Result<bool, anyhow::Error> {
-                    let mut conn = pool.get()?;
-                    Ok(db::try_acquire_playlist_lock(&mut conn, &pl, &wid, 600)?)
-                }
-            })
-            .await??;
-
-            if !lock_acquired {
-                log::info!(
-                    "{} {} {} skipped: lock not acquired",
-                    log_run_tag(&worker_id),
-                    pl_tag,
-                    log_phase_tag("LOCK")
-                );
-                failed_providers.insert(provider_name.clone());
-                continue;
-            }
-
-            // Register this lock so the Ctrl-C handler can release it if needed.
-            active_locks.lock().unwrap().push(playlist_name.clone());
 
             let adds = track_ops
                 .iter()
@@ -2529,6 +2542,21 @@ pub async fn run_worker_once(
                     }
                 })
                 .await;
+            }
+
+            // Record this provider's completion while still holding the lock, so
+            // an overlapping run that takes the lock next sees it as done.
+            if !failed_providers.contains(provider_name) && !original_ids.is_empty() {
+                tokio::task::spawn_blocking({
+                    let pool = db_pool.clone();
+                    let prov = provider_name.clone();
+                    let ids = original_ids.clone();
+                    move || -> Result<(), anyhow::Error> {
+                        let mut conn = pool.get()?;
+                        db::mark_events_synced_for_provider(&mut conn, &prov, &ids)
+                    }
+                })
+                .await??;
             }
 
             // release lock

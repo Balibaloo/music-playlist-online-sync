@@ -133,7 +133,7 @@ impl SpotifyProvider {
             // The list may come from a stale or incomplete cache. Declaring a
             // playlist gone makes the worker create a replacement, so confirm
             // against a live listing first.
-            self.invalidate_playlist_list_cache().await;
+            self.drop_playlist_list_cache().await?;
             playlists = self.list_user_playlists().await?;
         }
         let found = playlists.iter().find(|(id, _name)| id == playlist_id);
@@ -168,11 +168,13 @@ impl SpotifyProvider {
         Err(anyhow!("playlist_is_accessible failed: {}", status))
     }
     /// Drop the in-memory and persisted playlist list so the next
-    /// `list_user_playlists` call fetches from Spotify.
-    async fn invalidate_playlist_list_cache(&self) {
+    /// `list_user_playlists` call fetches from Spotify.  Fails if the
+    /// persisted row cannot be removed, because the next listing would then
+    /// silently reload the same stale data.
+    async fn drop_playlist_list_cache(&self) -> Result<()> {
         *self.playlist_cache.lock().await = None;
         let db_path = self.db_path.clone();
-        let _ = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
+        tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
             let conn = rusqlite::Connection::open(&db_path)?;
             conn.execute(
                 "DELETE FROM provider_playlist_list_cache WHERE provider_name = 'spotify'",
@@ -180,7 +182,8 @@ impl SpotifyProvider {
             )?;
             Ok(())
         })
-        .await;
+        .await??;
+        Ok(())
     }
     /// List all track URIs for a given Spotify playlist.
     async fn list_playlist_tracks_internal(&self, playlist_id: &str) -> Result<Vec<String>> {

@@ -1434,13 +1434,18 @@ pub async fn run_worker_once(
                 })
                 .await??;
 
-                // Mark original events as synced (so they don't get retried forever)
-                let ids_clone = all_ids.clone();
+                // Record the delete as applied for THIS provider only.  Marking
+                // it globally synced here would hide it from the providers still
+                // to come in this loop (and from failed or filtered-out ones),
+                // whose remote playlists would then never be deleted.  The
+                // all-provider completion logic below marks it globally synced.
+                let ids_clone = original_ids.clone();
                 let pool = db_pool.clone();
+                let prov = provider_name.clone();
                 tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                     let mut conn = pool.get()?;
                     if !ids_clone.is_empty() {
-                        db::mark_events_synced(&mut conn, &ids_clone)?;
+                        db::mark_events_synced_for_provider(&mut conn, &prov, &ids_clone)?;
                     }
                     Ok(())
                 })

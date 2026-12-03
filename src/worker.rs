@@ -1483,11 +1483,17 @@ pub async fn run_worker_once(
             // against the old remote contents, so a full sync from the local
             // folder replaces them.
             let mut replaced_remote = false;
+            // During a folder rename the queue key is still the old path, whose
+            // folder no longer exists; the local contents live under the new one.
+            let local_playlist_name: &str = rename_opt
+                .as_ref()
+                .map(|(_, to)| to.as_str())
+                .unwrap_or(playlist_name);
             let force_full_sync = !has_delete && remote_id_opt.is_none();
             if !has_delete && ((track_ops.is_empty() && rename_opt.is_none()) || force_full_sync) {
                 let (desired, failed) = compute_reconcile_desired(
                     cfg,
-                    playlist_name,
+                    local_playlist_name,
                     provider.clone(),
                     &db_pool,
                     trust_cache,
@@ -1738,7 +1744,7 @@ pub async fn run_worker_once(
                 if reconcile_desired.is_none() {
                     let (desired, failed) = compute_reconcile_desired(
                         cfg,
-                        playlist_name,
+                        local_playlist_name,
                         provider.clone(),
                         &db_pool,
                         trust_cache,

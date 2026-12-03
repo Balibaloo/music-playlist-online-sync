@@ -11,6 +11,15 @@ CREATE TABLE IF NOT EXISTS event_queue (
 
 CREATE INDEX IF NOT EXISTS idx_event_queue_unsynced ON event_queue(is_synced, timestamp);
 
+-- Per-provider event completion: which providers have already applied a
+-- still-unsynced event.  is_synced flips only once every provider has.
+CREATE TABLE IF NOT EXISTS event_provider_sync (
+  event_id INTEGER NOT NULL,
+  provider_name TEXT NOT NULL,
+  synced_at INTEGER NOT NULL,
+  PRIMARY KEY (event_id, provider_name)
+);
+
 -- playlist map
 CREATE TABLE IF NOT EXISTS playlist_map (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

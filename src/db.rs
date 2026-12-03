@@ -145,6 +145,19 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
          );",
     );
 
+    // Per-provider event completion.  `event_queue.is_synced` is only set once
+    // EVERY provider has applied an event; this table records the providers
+    // that already have, so a provider that is failing (e.g. revoked token)
+    // cannot cause the healthy ones to re-apply the same adds on every run.
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS event_provider_sync ( \
+           event_id INTEGER NOT NULL, \
+           provider_name TEXT NOT NULL, \
+           synced_at INTEGER NOT NULL, \
+           PRIMARY KEY (event_id, provider_name) \
+         );",
+    );
+
     // Historically playlist_map stored bare playlist_name keys for Spotify.
     // We now uniformly prefix every key with "<provider>::".  Migrate any
     // remaining bare keys by prefixing them with "spotify::".
@@ -267,11 +280,18 @@ pub fn fetch_unsynced_events(conn: &Connection) -> Result<Vec<Event>> {
 /// Returns the number of rows removed.
 pub fn clear_unsynced_events(conn: &mut Connection) -> Result<usize> {
     let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM event_provider_sync WHERE event_id IN \
+         (SELECT id FROM event_queue WHERE is_synced = 0)",
+        [],
+    )?;
     let removed = tx.execute("DELETE FROM event_queue WHERE is_synced = 0", [])?;
     tx.commit()?;
     Ok(removed)
 }
 
+/// Mark events as fully synced (applied by every provider).  The per-provider
+/// bookkeeping rows are no longer needed at that point and are dropped.
 pub fn mark_events_synced(conn: &mut Connection, ids: &[i64]) -> Result<()> {
     let tx = conn.transaction()?;
     for id in ids {
@@ -279,9 +299,51 @@ pub fn mark_events_synced(conn: &mut Connection, ids: &[i64]) -> Result<()> {
             "UPDATE event_queue SET is_synced = 1 WHERE id = ?1",
             params![id],
         )?;
+        tx.execute(
+            "DELETE FROM event_provider_sync WHERE event_id = ?1",
+            params![id],
+        )?;
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Record that `provider` has applied the given events, without marking them
+/// globally synced.  Used when another provider failed in the same run.
+pub fn mark_events_synced_for_provider(
+    conn: &mut Connection,
+    provider: &str,
+    ids: &[i64],
+) -> Result<()> {
+    let now = Utc::now().timestamp();
+    let tx = conn.transaction()?;
+    for id in ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO event_provider_sync (event_id, provider_name, synced_at) \
+             VALUES (?1, ?2, ?3)",
+            params![id, provider, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Ids of still-unsynced events that `provider` has already applied.
+pub fn fetch_provider_synced_event_ids(
+    conn: &Connection,
+    provider: &str,
+) -> Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.event_id FROM event_provider_sync s \
+         JOIN event_queue q ON q.id = s.event_id \
+         WHERE s.provider_name = ?1 AND q.is_synced = 0",
+    )?;
+    let rows = stmt.query_map(params![provider], |r| r.get::<_, i64>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
 }
 
 /// Save raw credential JSON for a provider (provider = "spotify" or "tidal")

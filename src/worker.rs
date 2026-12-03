@@ -28,6 +28,15 @@ fn log_phase_tag(phase: &str) -> String {
     format!("[PH:{:<width$}]", phase, width = PHASE_WIDTH)
 }
 
+/// True when a token error means the stored grant itself is dead (revoked or
+/// expired refresh token), i.e. retrying is pointless until the user re-runs
+/// `auth <provider>`.
+pub fn is_auth_revoked_error(msg: &str) -> bool {
+    msg.contains("invalid_grant")
+        || msg.contains("Refresh token revoked")
+        || msg.contains("no refresh token")
+}
+
 async fn mark_events_synced_async(pool: db::DbPool, ids: Vec<i64>) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -858,8 +867,17 @@ pub async fn run_worker_once(
     }
 
     // Apply optional provider filter (e.g. when reconciling a single playlist)
+    // Providers that are configured but excluded by the filter still have to
+    // apply every event later, so a filtered run must not mark events as
+    // globally synced on their behalf.
+    let mut excluded_providers: Vec<String> = Vec::new();
     if let Some(filter) = provider_filter {
         let filter_lc = filter.to_ascii_lowercase();
+        excluded_providers = providers
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| !name.eq_ignore_ascii_case(&filter_lc))
+            .collect();
         providers.retain(|(name, _)| name.eq_ignore_ascii_case(&filter_lc));
         if providers.is_empty() {
             anyhow::bail!(
@@ -876,8 +894,56 @@ pub async fn run_worker_once(
 
     let remote_whitelist = compile_whitelist(Some(cfg.effective_remote_whitelist()));
 
+    use std::collections::{HashMap, HashSet};
+
+    // Providers whose stored grant is dead.  They are skipped for the whole
+    // run instead of failing (with retries) once per playlist.
+    let mut dead_providers: HashSet<String> = HashSet::new();
+    for (name, provider) in &providers {
+        if let Err(e) = provider.get_bearer().await {
+            let msg = format!("{:#}", e);
+            if is_auth_revoked_error(&msg) {
+                log::error!(
+                    "{} provider={} authorization is no longer valid ({}); skipping it this run. \
+                     Re-authorize with `auth {}` – its pending events stay queued.",
+                    log_run_tag(&worker_id),
+                    name,
+                    msg,
+                    name
+                );
+                dead_providers.insert(name.clone());
+            } else {
+                log::warn!(
+                    "{} provider={} token preflight failed: {}",
+                    log_run_tag(&worker_id),
+                    name,
+                    msg
+                );
+            }
+        }
+    }
+
+    // Events each provider has already applied in an earlier run in which
+    // another provider failed.  Those must not be applied to it again.
+    let mut provider_done: HashMap<String, HashSet<i64>> = HashMap::new();
+    for name in providers
+        .iter()
+        .map(|(name, _)| name)
+        .chain(excluded_providers.iter())
+    {
+        let done = tokio::task::spawn_blocking({
+            let pool = db_pool.clone();
+            let name = name.clone();
+            move || -> Result<HashSet<i64>, anyhow::Error> {
+                let conn = pool.get().context("pool: load per-provider synced events")?;
+                db::fetch_provider_synced_event_ids(&conn, &name)
+            }
+        })
+        .await??;
+        provider_done.insert(name.clone(), done);
+    }
+
     // Group events per playlist_name
-    use std::collections::HashMap;
     let mut groups: HashMap<String, Vec<Event>> = HashMap::new();
     for ev in events.into_iter() {
         groups.entry(ev.playlist_name.clone()).or_default().push(ev);
@@ -903,47 +969,79 @@ pub async fn run_worker_once(
             continue;
         }
         // Process providers sequentially (safety). Could be parallelized with locks.
-        // Collapse events and compute original IDs once (invariant across providers).
-        let collapsed = collapse_events(evs);
-        let original_ids: Vec<i64> = evs.iter().map(|ev| ev.id).collect();
+        let all_ids: Vec<i64> = evs.iter().map(|ev| ev.id).collect();
+        let all_evs = evs;
+        // Providers that failed for this playlist, and the event ids each
+        // provider attempted (so the successful ones can be recorded).
+        let mut failed_providers: HashSet<String> = HashSet::new();
+        let mut provider_attempted: Vec<(String, Vec<i64>)> = Vec::new();
+        for (provider_name, provider) in &providers {
+            let pl_tag = log_playlist_tag(playlist_name, provider_name);
 
-        let mut rename_opt: Option<(String, String)> = None;
-        let mut has_delete: bool = false;
-        let mut track_ops: Vec<(EventAction, Option<String>)> = Vec::new();
-        for op in &collapsed {
-            match &op.action {
-                EventAction::Rename { from, to } => rename_opt = Some((from.clone(), to.clone())),
-                EventAction::Delete => has_delete = true,
-                EventAction::Add => track_ops.push((EventAction::Add, op.track_path.clone())),
-                EventAction::Remove => track_ops.push((EventAction::Remove, op.track_path.clone())),
-                _ => {}
+            if dead_providers.contains(provider_name) {
+                failed_providers.insert(provider_name.clone());
+                continue;
             }
-        }
 
-        // When a folder rename is present, rewrite stale track paths so that
-        // file-based resolution (ISRC extraction, etc.) can find the files at
-        // their new location on disk.
-        if let Some((ref from_name, ref to_name)) = rename_opt {
-            let old_prefix = cfg
-                .root_folder
-                .join(from_name)
-                .to_string_lossy()
-                .to_string();
-            let new_prefix = cfg.root_folder.join(to_name).to_string_lossy().to_string();
-            for (_action, track_path_opt) in track_ops.iter_mut() {
-                if let Some(tp) = track_path_opt {
-                    if tp.starts_with(&old_prefix) {
-                        let rewritten = format!("{}{}", new_prefix, &tp[old_prefix.len()..]);
-                        log::debug!("rename_rewrite: {} -> {}", tp, rewritten);
-                        *tp = rewritten;
+            let pending: Vec<Event> = match provider_done.get(provider_name) {
+                Some(done) if !done.is_empty() => all_evs
+                    .iter()
+                    .filter(|ev| !done.contains(&ev.id))
+                    .cloned()
+                    .collect(),
+                _ => all_evs.clone(),
+            };
+            if pending.is_empty() {
+                log::debug!(
+                    "{} {} {} nothing pending for this provider (already applied)",
+                    log_run_tag(&worker_id),
+                    pl_tag,
+                    log_phase_tag("START")
+                );
+                continue;
+            }
+            let evs = &pending;
+
+            // Collapse only the events this provider still has to apply.
+            let collapsed = collapse_events(evs);
+            let original_ids: Vec<i64> = evs.iter().map(|ev| ev.id).collect();
+
+            let mut rename_opt: Option<(String, String)> = None;
+            let mut has_delete: bool = false;
+            let mut track_ops: Vec<(EventAction, Option<String>)> = Vec::new();
+            for op in &collapsed {
+                match &op.action {
+                    EventAction::Rename { from, to } => rename_opt = Some((from.clone(), to.clone())),
+                    EventAction::Delete => has_delete = true,
+                    EventAction::Add => track_ops.push((EventAction::Add, op.track_path.clone())),
+                    EventAction::Remove => track_ops.push((EventAction::Remove, op.track_path.clone())),
+                    _ => {}
+                }
+            }
+
+            // When a folder rename is present, rewrite stale track paths so that
+            // file-based resolution (ISRC extraction, etc.) can find the files at
+            // their new location on disk.
+            if let Some((ref from_name, ref to_name)) = rename_opt {
+                let old_prefix = cfg
+                    .root_folder
+                    .join(from_name)
+                    .to_string_lossy()
+                    .to_string();
+                let new_prefix = cfg.root_folder.join(to_name).to_string_lossy().to_string();
+                for (_action, track_path_opt) in track_ops.iter_mut() {
+                    if let Some(tp) = track_path_opt {
+                        if tp.starts_with(&old_prefix) {
+                            let rewritten = format!("{}{}", new_prefix, &tp[old_prefix.len()..]);
+                            log::debug!("rename_rewrite: {} -> {}", tp, rewritten);
+                            *tp = rewritten;
+                        }
                     }
                 }
             }
-        }
 
-        let mut all_providers_ok = true;
-        for (provider_name, provider) in &providers {
-            let pl_tag = log_playlist_tag(playlist_name, provider_name);
+            provider_attempted.push((provider_name.clone(), original_ids.clone()));
+
             log::info!(
                 "{} {} {} starting playlist processing (events={})",
                 log_run_tag(&worker_id),
@@ -971,7 +1069,7 @@ pub async fn run_worker_once(
                     pl_tag,
                     log_phase_tag("LOCK")
                 );
-                all_providers_ok = false;
+                failed_providers.insert(provider_name.clone());
                 continue;
             }
 
@@ -1088,7 +1186,7 @@ pub async fn run_worker_once(
                 .await??;
 
                 // Mark original events as synced (so they don't get retried forever)
-                let ids_clone = original_ids.clone();
+                let ids_clone = all_ids.clone();
                 let pool = db_pool.clone();
                 tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                     let mut conn = pool.get()?;
@@ -1228,7 +1326,7 @@ pub async fn run_worker_once(
                         // release lock and continue
                         active_locks.lock().unwrap().retain(|n| n != playlist_name);
                         release_lock_async(&db_pool, playlist_name, &worker_id).await;
-                        all_providers_ok = false;
+                        failed_providers.insert(provider_name.clone());
                         continue;
                     }
                 }
@@ -1307,7 +1405,7 @@ pub async fn run_worker_once(
                                         active_locks.lock().unwrap().retain(|n| n != playlist_name);
                                         release_lock_async(&db_pool, playlist_name, &worker_id)
                                             .await;
-                                        all_providers_ok = false;
+                                        failed_providers.insert(provider_name.clone());
                                         continue;
                                     }
                                 }
@@ -2179,7 +2277,7 @@ pub async fn run_worker_once(
                     log_phase_tag("BATCH_REM"),
                     e
                 );
-                all_providers_ok = false;
+                failed_providers.insert(provider_name.clone());
                 batches_ok = false;
             }
             if let Err(e) = apply_in_batches(
@@ -2202,7 +2300,7 @@ pub async fn run_worker_once(
                     log_phase_tag("BATCH_ADD"),
                     e
                 );
-                all_providers_ok = false;
+                failed_providers.insert(provider_name.clone());
                 batches_ok = false;
             }
 
@@ -2254,22 +2352,77 @@ pub async fn run_worker_once(
         }
 
         // Mark events as synced only when ALL providers succeeded.  If any
-        // provider failed we leave the events unsynced so the next worker
-        // cycle will retry them.
-        if all_providers_ok {
-            mark_events_synced_async(db_pool.clone(), original_ids.clone()).await?;
+        // provider failed the events stay queued for it, but the providers
+        // that did succeed are recorded so they are not asked to apply the
+        // same adds/removes again on the next cycle.
+        if failed_providers.is_empty() && excluded_providers.is_empty() {
+            mark_events_synced_async(db_pool.clone(), all_ids.clone()).await?;
             log::info!(
                 "{} events_synced count={} playlist={:?}",
                 log_run_tag(&worker_id),
-                original_ids.len(),
+                all_ids.len(),
+                playlist_name
+            );
+        } else if failed_providers.is_empty() {
+            // Provider-filtered run: everything succeeded for the selected
+            // provider(s).  Record that, and only mark globally synced the
+            // events the excluded providers had already applied themselves.
+            for (prov, ids) in provider_attempted {
+                if ids.is_empty() {
+                    continue;
+                }
+                tokio::task::spawn_blocking({
+                    let pool = db_pool.clone();
+                    move || -> Result<(), anyhow::Error> {
+                        let mut conn = pool.get()?;
+                        db::mark_events_synced_for_provider(&mut conn, &prov, &ids)
+                    }
+                })
+                .await??;
+            }
+            let fully_done: Vec<i64> = all_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    excluded_providers.iter().all(|p| {
+                        provider_done.get(p).map(|d| d.contains(id)).unwrap_or(false)
+                    })
+                })
+                .collect();
+            let left = all_ids.len() - fully_done.len();
+            if !fully_done.is_empty() {
+                mark_events_synced_async(db_pool.clone(), fully_done).await?;
+            }
+            log::info!(
+                "{} events_synced_for_filtered_provider count={} still_pending_for_other_providers={} playlist={:?}",
+                log_run_tag(&worker_id),
+                all_ids.len(),
+                left,
                 playlist_name
             );
         } else {
+            for (prov, ids) in provider_attempted {
+                if failed_providers.contains(&prov) || ids.is_empty() {
+                    continue;
+                }
+                tokio::task::spawn_blocking({
+                    let pool = db_pool.clone();
+                    let prov = prov.clone();
+                    move || -> Result<(), anyhow::Error> {
+                        let mut conn = pool.get()?;
+                        db::mark_events_synced_for_provider(&mut conn, &prov, &ids)
+                    }
+                })
+                .await??;
+            }
+            let mut failed: Vec<&String> = failed_providers.iter().collect();
+            failed.sort();
             log::warn!(
-                "{} events_NOT_synced count={} playlist={:?} (some providers failed, will retry)",
+                "{} events_NOT_synced count={} playlist={:?} (failed providers: {:?}; will retry those only)",
                 log_run_tag(&worker_id),
-                original_ids.len(),
-                playlist_name
+                all_ids.len(),
+                playlist_name,
+                failed
             );
         }
     }

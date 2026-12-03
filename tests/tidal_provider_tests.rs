@@ -51,6 +51,9 @@ fn tidal_ensure_playlist_happy_path() {
     })
     .to_string();
     db::save_credential_raw(&conn, "tidal", &stored, None, None).unwrap();
+    // ensure_playlist refuses to create when it cannot list the library, so
+    // provide a (known, empty) playlist list.
+    db::upsert_provider_playlist_list_cache(&conn, "tidal", &[]).unwrap();
 
     let provider = TidalProvider::new(
         "cid".into(),

@@ -48,10 +48,24 @@ mod tests {
             assert!(cache.is_none());
         }
 
-        // Add an entry (should write to DB without warming full cache)
+        // With no persisted list, adding must NOT create a one-entry row:
+        // it would be read back as the user's complete library.
         prov.cache_add_entry("pl1", "My Playlist").await;
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open db");
+            let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
+                .expect("get cache");
+            assert!(got.is_none());
+        }
 
-        // Verify DB row exists and contains the new entry
+        // With a persisted list, entries are added to it without warming
+        // the in-memory cache.
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open db");
+            crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &[])
+                .expect("seed cache");
+        }
+        prov.cache_add_entry("pl1", "My Playlist").await;
         {
             let conn = rusqlite::Connection::open(&path).expect("open db");
             let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
@@ -114,7 +128,14 @@ impl SpotifyProvider {
     /// local mapping still points at the old id.
     async fn playlist_is_accessible(&self, playlist_id: &str) -> Result<Option<String>> {
         // Check whether the playlist is still visible in the user's library.
-        let playlists = self.list_user_playlists().await?;
+        let mut playlists = self.list_user_playlists().await?;
+        if !playlists.iter().any(|(id, _name)| id == playlist_id) {
+            // The list may come from a stale or incomplete cache. Declaring a
+            // playlist gone makes the worker create a replacement, so confirm
+            // against a live listing first.
+            self.invalidate_playlist_list_cache().await;
+            playlists = self.list_user_playlists().await?;
+        }
         let found = playlists.iter().find(|(id, _name)| id == playlist_id);
         let current_name = match found {
             Some((_id, name)) => name.clone(),
@@ -145,6 +166,21 @@ impl SpotifyProvider {
             return Ok(None);
         }
         Err(anyhow!("playlist_is_accessible failed: {}", status))
+    }
+    /// Drop the in-memory and persisted playlist list so the next
+    /// `list_user_playlists` call fetches from Spotify.
+    async fn invalidate_playlist_list_cache(&self) {
+        *self.playlist_cache.lock().await = None;
+        let db_path = self.db_path.clone();
+        let _ = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "DELETE FROM provider_playlist_list_cache WHERE provider_name = 'spotify'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await;
     }
     /// List all track URIs for a given Spotify playlist.
     async fn list_playlist_tracks_internal(&self, playlist_id: &str) -> Result<Vec<String>> {
@@ -303,11 +339,10 @@ impl SpotifyProvider {
                         entries.push((pid.clone(), nm.clone()));
                     }
                     crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
-                } else {
-                    // No DB cache row: create a minimal one containing this single entry
-                    let entries = vec![(pid.clone(), nm.clone())];
-                    crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
                 }
+                // No DB cache row: leave it absent. A one-entry row would be
+                // read back as the complete library and make every other
+                // mapped playlist look deleted.
                 Ok(())
             })
             .await;
@@ -348,10 +383,8 @@ impl SpotifyProvider {
                 if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "spotify") {
                     entries.push((id.clone(), nm.clone()));
                     crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
-                } else {
-                    let entries = vec![(id.clone(), nm.clone())];
-                    crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
                 }
+                // No DB cache row: leave it absent (see cache_update_name).
                 Ok(())
             })
             .await;
@@ -616,12 +649,13 @@ impl Provider for SpotifyProvider {
                 }
             }
             Err(e) => {
-                // Non-fatal: if listing fails we fall through to create.
-                log::warn!(
-                    "SpotifyProvider ensure_playlist: could not list playlists to check for '{}': {}",
+                // Creating without knowing what already exists produces a
+                // duplicate on every transient listing failure; retry later.
+                return Err(anyhow!(
+                    "ensure_playlist: could not list playlists to check for '{}': {}",
                     name,
                     e
-                );
+                ));
             }
         }
 

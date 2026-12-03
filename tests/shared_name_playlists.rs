@@ -1,0 +1,98 @@
+//! Two local folders can have the same name and therefore the same remote
+//! display name. Each must get its own remote playlist: adopting an existing
+//! playlist purely by name made two folders overwrite each other's contents.
+
+use mockito::{Matcher, Server};
+use music_file_playlist_online_sync::api::tidal::TidalProvider;
+use music_file_playlist_online_sync::api::Provider;
+use music_file_playlist_online_sync::db;
+use rusqlite::Connection;
+use serde_json::json;
+use std::collections::HashSet;
+use tempfile::tempdir;
+
+#[test]
+fn mapping_helpers_identify_shared_remote_ids() {
+    let td = tempdir().unwrap();
+    let conn = Connection::open(td.path().join("t.db")).unwrap();
+    db::run_migrations(&conn).unwrap();
+    db::upsert_playlist_map(&conn, "tidal", "A/Same", "id-1").unwrap();
+    db::upsert_playlist_map(&conn, "tidal", "B/Same", "id-1").unwrap();
+    db::upsert_playlist_map(&conn, "tidal", "C/Other", "id-2").unwrap();
+    db::upsert_playlist_map(&conn, "spotify", "B/Same", "id-1").unwrap();
+
+    let other = db::remote_ids_mapped_elsewhere(&conn, "tidal", "B/Same").unwrap();
+    assert_eq!(other, HashSet::from(["id-1".to_string(), "id-2".to_string()]));
+    let other = db::remote_ids_mapped_elsewhere(&conn, "tidal", "C/Other").unwrap();
+    assert_eq!(other, HashSet::from(["id-1".to_string()]));
+
+    // The earliest mapping keeps the id; the later one must give it up.
+    assert!(!db::remote_id_owned_by_other_playlist(&conn, "tidal", "A/Same", "id-1").unwrap());
+    assert!(db::remote_id_owned_by_other_playlist(&conn, "tidal", "B/Same", "id-1").unwrap());
+    // Other providers' rows are irrelevant.
+    assert!(!db::remote_id_owned_by_other_playlist(&conn, "spotify", "B/Same", "id-1").unwrap());
+    assert!(!db::remote_id_owned_by_other_playlist(&conn, "tidal", "C/Other", "id-2").unwrap());
+}
+
+#[tokio::test]
+async fn ensure_playlist_does_not_adopt_an_id_owned_by_another_folder() {
+    let mut server = Server::new_async().await;
+    std::env::set_var("TIDAL_API_BASE", server.url());
+
+    let td = tempdir().unwrap();
+    let db_path = td.path().join("t.db");
+    let conn = Connection::open(&db_path).unwrap();
+    db::run_migrations(&conn).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let token = json!({"access_token":"valid","token_type":"Bearer","expires_at":now+3600,
+                       "refresh_token":null,"scope":""})
+    .to_string();
+    db::save_credential_raw(&conn, "tidal", &token, None, None).unwrap();
+    // The account already has one playlist called "Same".
+    db::upsert_provider_playlist_list_cache(
+        &conn,
+        "tidal",
+        &[("existing-1".to_string(), "Same".to_string())],
+    )
+    .unwrap();
+    drop(conn);
+
+    let create = server
+        .mock("POST", Matcher::Regex("^//?playlists\\?countryCode=US$".into()))
+        .with_status(201)
+        .with_header("content-type", "application/json")
+        .with_body(json!({ "id": "new-2" }).to_string())
+        .expect(1)
+        .create_async()
+        .await;
+
+    let provider = TidalProvider::new(
+        "cid".into(),
+        "csecret".into(),
+        db_path.clone(),
+        None,
+        Default::default(),
+    );
+
+    // No other folder owns it: adopt the existing playlist, create nothing.
+    let id = provider
+        .ensure_playlist_excluding("Same", "", &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(id, "existing-1");
+
+    // Another folder owns "existing-1": this folder gets a new playlist.
+    let id = provider
+        .ensure_playlist_excluding("Same", "", &HashSet::from(["existing-1".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(id, "new-2");
+    create.assert_async().await;
+
+    // Both now exist; with "existing-1" excluded the second one is reused.
+    let id = provider
+        .ensure_playlist_excluding("Same", "", &HashSet::from(["existing-1".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(id, "new-2");
+}

@@ -405,6 +405,52 @@ pub fn get_remote_playlist_id(
     Ok(row.flatten())
 }
 
+/// Remote ids that `provider` has mapped to local playlists other than
+/// `playlist_name`. Used to stop a playlist from adopting (by display name)
+/// a remote playlist that already belongs to a different folder.
+pub fn remote_ids_mapped_elsewhere(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let key = playlist_map_key(provider, playlist_name);
+    let prefix = playlist_map_key(provider, "");
+    let mut stmt = conn.prepare(
+        "SELECT remote_id FROM playlist_map \
+         WHERE substr(playlist_name, 1, length(?1)) = ?1 AND playlist_name != ?2 \
+           AND remote_id IS NOT NULL AND remote_id != ''",
+    )?;
+    let rows = stmt.query_map(params![prefix, key], |r| r.get::<_, String>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
+}
+
+/// True when `remote_id` is mapped to more than one local playlist for
+/// `provider` and `playlist_name` is not the earliest of them. The earliest
+/// mapping keeps the remote playlist; later ones must get their own.
+pub fn remote_id_owned_by_other_playlist(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+    remote_id: &str,
+) -> Result<bool> {
+    let key = playlist_map_key(provider, playlist_name);
+    let prefix = playlist_map_key(provider, "");
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT playlist_name FROM playlist_map \
+             WHERE substr(playlist_name, 1, length(?1)) = ?1 AND remote_id = ?2 \
+             ORDER BY id LIMIT 1",
+            params![prefix, remote_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(matches!(owner, Some(o) if o != key))
+}
+
 /// Upsert playlist_map entry with remote_id, scoped by provider
 pub fn upsert_playlist_map(
     conn: &Connection,

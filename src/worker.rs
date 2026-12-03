@@ -52,6 +52,51 @@ async fn mark_events_synced_async(pool: db::DbPool, ids: Vec<i64>) -> Result<()>
 
 /// Release a playlist processing lock in a background blocking task.
 /// Ignores errors so callers can use this in error-recovery paths.
+/// Find or create the remote playlist for `playlist_name`, never adopting a
+/// remote playlist that is already mapped to a different local playlist.
+/// Display names are not unique: two folders with the same name must each
+/// get their own remote playlist.
+async fn ensure_playlist_for(
+    provider: &dyn Provider,
+    db_pool: &db::DbPool,
+    provider_name: &str,
+    playlist_name: &str,
+    display_name: &str,
+) -> Result<String> {
+    let pool = db_pool.clone();
+    let prov = provider_name.to_string();
+    let pl = playlist_name.to_string();
+    let exclude = tokio::task::spawn_blocking(
+        move || -> Result<std::collections::HashSet<String>, anyhow::Error> {
+            let conn = pool.get()?;
+            Ok(db::remote_ids_mapped_elsewhere(&conn, &prov, &pl)?)
+        },
+    )
+    .await??;
+    provider
+        .ensure_playlist_excluding(display_name, "", &exclude)
+        .await
+}
+
+/// True when `remote_id` is also mapped to another local playlist of this
+/// provider (any, not only an earlier one).
+async fn remote_id_in_use_elsewhere(
+    db_pool: &db::DbPool,
+    provider_name: &str,
+    playlist_name: &str,
+    remote_id: &str,
+) -> Result<bool> {
+    let pool = db_pool.clone();
+    let prov = provider_name.to_string();
+    let pl = playlist_name.to_string();
+    let rid = remote_id.to_string();
+    tokio::task::spawn_blocking(move || -> Result<bool, anyhow::Error> {
+        let conn = pool.get()?;
+        Ok(db::remote_ids_mapped_elsewhere(&conn, &prov, &pl)?.contains(&rid))
+    })
+    .await?
+}
+
 async fn release_lock_async(pool: &db::DbPool, playlist_name: &str, worker_id: &str) {
     let pool = pool.clone();
     let pln = playlist_name.to_string();
@@ -652,7 +697,7 @@ async fn apply_in_batches(
 
                             // Recreate the playlist via ensure_playlist using the
                             // current display name, then update playlist_map.
-                            match provider.ensure_playlist(remote_display_name, "").await {
+                            match ensure_playlist_for(provider.as_ref(), db_pool, &prov_name, playlist_name, remote_display_name).await {
                                 Ok(new_id) => {
                                     let pool = db_pool.clone();
                                     let pl = playlist_name.to_string();
@@ -1111,10 +1156,72 @@ pub async fn run_worker_once(
             })
             .await??;
 
+            // A remote playlist must belong to exactly one local playlist. Older
+            // versions adopted playlists by display name, so two folders with the
+            // same name could end up mapped to one remote id and overwrite each
+            // other on every reconcile. The earliest mapping keeps the id; any
+            // later one drops it here and gets its own playlist below.
+            let remote_id_opt = match remote_id_opt {
+                Some(rid) => {
+                    let owned_elsewhere = tokio::task::spawn_blocking({
+                        let pool = db_pool.clone();
+                        let pl = playlist_name.clone();
+                        let prov = provider_name.clone();
+                        let rid = rid.clone();
+                        move || -> Result<bool, anyhow::Error> {
+                            let conn = pool.get()?;
+                            Ok(db::remote_id_owned_by_other_playlist(&conn, &prov, &pl, &rid)?)
+                        }
+                    })
+                    .await??;
+                    if owned_elsewhere {
+                        log::warn!(
+                            "{} {} {} remote_id_shared_with_other_playlist id={} – detaching; this playlist gets its own",
+                            log_run_tag(&worker_id),
+                            pl_tag,
+                            log_phase_tag("REMOTE_ID"),
+                            rid
+                        );
+                        tokio::task::spawn_blocking({
+                            let pool = db_pool.clone();
+                            let pl = playlist_name.clone();
+                            let prov = provider_name.clone();
+                            move || -> Result<(), anyhow::Error> {
+                                let conn = pool.get()?;
+                                db::delete_playlist_map(&conn, &prov, &pl)?;
+                                Ok(())
+                            }
+                        })
+                        .await??;
+                        None
+                    } else {
+                        Some(rid)
+                    }
+                }
+                None => None,
+            };
+
             // If this playlist is being deleted, attempt to delete remotely and clean up local state,
             // then skip any add/remove operations.
             if has_delete {
-                if let Some(remote_id) = remote_id_opt.clone() {
+                // Never delete a remote playlist another local playlist still uses.
+                let deletable = match remote_id_opt.clone() {
+                    Some(rid)
+                        if remote_id_in_use_elsewhere(&db_pool, &provider_name, playlist_name, &rid)
+                            .await? =>
+                    {
+                        log::warn!(
+                            "{} {} {} remote_playlist_kept id={} – still mapped to another local playlist",
+                            log_run_tag(&worker_id),
+                            pl_tag,
+                            log_phase_tag("DELETE"),
+                            rid
+                        );
+                        None
+                    }
+                    other => other,
+                };
+                if let Some(remote_id) = deletable {
                     let mut attempt = 0u32;
                     loop {
                         attempt += 1;
@@ -1291,7 +1398,7 @@ pub async fn run_worker_once(
                 rid
             } else {
                 // create via provider.ensure_playlist
-                match provider.ensure_playlist(&remote_display_name, "").await {
+                match ensure_playlist_for(provider.as_ref(), &db_pool, &provider_name, playlist_name, &remote_display_name).await {
                     Ok(rid) => {
                         // persist
                         let pl = playlist_name.clone();
@@ -1359,7 +1466,7 @@ pub async fn run_worker_once(
                                     log_phase_tag("REMOTE_ID"),
                                     remote_id
                                 );
-                                match provider.ensure_playlist(&remote_display_name, "").await {
+                                match ensure_playlist_for(provider.as_ref(), &db_pool, &provider_name, playlist_name, &remote_display_name).await {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -1568,7 +1675,7 @@ pub async fn run_worker_once(
                                     remote_id
                                 );
 
-                                match provider.ensure_playlist(&remote_display_name, "").await {
+                                match ensure_playlist_for(provider.as_ref(), &db_pool, &provider_name, playlist_name, &remote_display_name).await {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -1738,7 +1845,7 @@ pub async fn run_worker_once(
                                     remote_id
                                 );
 
-                                match provider.ensure_playlist(&new_remote_name, "").await {
+                                match ensure_playlist_for(provider.as_ref(), &db_pool, &provider_name, playlist_name, &new_remote_name).await {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -2645,7 +2752,18 @@ pub async fn purge_deleted_playlists(cfg: &Config) -> Result<()> {
         );
 
         // Delete the remote playlist if we have both a remote_id and a live provider.
-        if let Some(rid) = remote_id {
+        let shared = match remote_id {
+            Some(rid) => {
+                remote_id_in_use_elsewhere(&db_pool, provider_name, playlist_name, rid).await?
+            }
+            None => false,
+        };
+        if shared {
+            log::warn!(
+                "purge_deleted_playlists: keeping remote playlist provider={} id={:?} – still mapped to another local playlist",
+                provider_name, remote_id
+            );
+        } else if let Some(rid) = remote_id {
             match providers.get(provider_name.as_str()) {
                 Some(provider) => {
                     match provider.delete_playlist(rid).await {

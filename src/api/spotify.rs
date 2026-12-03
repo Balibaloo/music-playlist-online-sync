@@ -633,13 +633,25 @@ impl Provider for SpotifyProvider {
         SpotifyProvider::is_authenticated(self)
     }
     async fn ensure_playlist(&self, name: &str, description: &str) -> Result<String> {
+        self.ensure_playlist_excluding(name, description, &std::collections::HashSet::new())
+            .await
+    }
+    async fn ensure_playlist_excluding(
+        &self,
+        name: &str,
+        description: &str,
+        exclude: &std::collections::HashSet<String>,
+    ) -> Result<String> {
         // Before creating a new playlist, check whether the user already owns
         // one with this exact name. This keeps Spotify behavior aligned with
         // TIDAL and prevents duplicates when the local mapping is missing or
         // stale but the remote playlist still exists.
         match self.list_user_playlists().await {
             Ok(playlists) => {
-                if let Some((existing_id, _)) = playlists.iter().find(|(_id, n)| n == name) {
+                if let Some((existing_id, _)) = playlists
+                    .iter()
+                    .find(|(id, n)| n == name && !exclude.contains(id))
+                {
                     log::info!(
                         "SpotifyProvider ensure_playlist: found existing playlist '{}' with id {}",
                         name,

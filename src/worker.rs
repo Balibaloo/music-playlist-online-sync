@@ -52,6 +52,68 @@ async fn mark_events_synced_async(pool: db::DbPool, ids: Vec<i64>) -> Result<()>
 
 /// Release a playlist processing lock in a background blocking task.
 /// Ignores errors so callers can use this in error-recovery paths.
+/// Compute the remote URIs the playlist should contain, from the local folder.
+///
+/// Returns `(desired, failed)`.  `desired` is `None` when nothing should be
+/// reconciled (the computation failed, or the folder has tracks but none could
+/// be resolved, in which case the remote is left alone).  `failed` is true
+/// when the computation itself errored and the provider's events must be
+/// retried rather than recorded as applied.
+async fn compute_reconcile_desired(
+    cfg: &Config,
+    playlist_name: &str,
+    provider: Arc<dyn Provider>,
+    db_pool: &db::DbPool,
+    trust_cache: bool,
+    worker_id: &str,
+    pl_tag: &str,
+) -> (Option<Vec<String>>, bool) {
+    log::info!(
+        "{} {} {} reconcile_compute_desired_uris",
+        log_run_tag(worker_id),
+        pl_tag,
+        log_phase_tag("RESOLVE")
+    );
+    match desired_remote_uris_for_playlist(cfg, playlist_name, provider, db_pool, trust_cache).await
+    {
+        Ok((desired, local_track_count)) => {
+            log::info!(
+                "{} {} {} reconcile_desired_uris_computed count={} local_track_count={}",
+                log_run_tag(worker_id),
+                pl_tag,
+                log_phase_tag("RESOLVE"),
+                desired.len(),
+                local_track_count
+            );
+            if !desired.is_empty() || local_track_count == 0 {
+                // Either we have URIs to sync, or the local playlist is
+                // genuinely empty and the remote should be cleared to match.
+                (Some(desired), false)
+            } else {
+                // Tracks exist locally but none resolved: do not wipe the remote.
+                log::warn!(
+                    "{} {} {} reconcile_all_lookups_failed local_tracks={} – remote playlist left unchanged",
+                    log_run_tag(worker_id),
+                    pl_tag,
+                    log_phase_tag("RESOLVE"),
+                    local_track_count
+                );
+                (None, false)
+            }
+        }
+        Err(e) => {
+            log::warn!(
+                "{} {} {} reconcile_compute_desired_uris_failed error={}",
+                log_run_tag(worker_id),
+                pl_tag,
+                log_phase_tag("RESOLVE"),
+                e
+            );
+            (None, true)
+        }
+    }
+}
+
 /// Find or create the remote playlist for `playlist_name`, never adopting a
 /// remote playlist that is already mapped to a different local playlist.
 /// Display names are not unique: two folders with the same name must each
@@ -1397,58 +1459,37 @@ pub async fn run_worker_once(
             // computation because it's the only way we can detect an out‑of‑sync
             // playlist.
             let mut reconcile_desired: Option<Vec<String>> = None;
-            let has_track_ops = !track_ops.is_empty();
-            if !has_delete && !has_track_ops && rename_opt.is_none() {
+            // Set when this run points the playlist at a different (new or
+            // adopted) remote playlist.  Queued adds/removes are only a delta
+            // against the old remote contents, so they are dropped in favour of
+            // a full sync from the local folder.
+            let mut replaced_remote = false;
+            let force_full_sync = !has_delete && remote_id_opt.is_none();
+            if force_full_sync && !track_ops.is_empty() {
                 log::info!(
-                    "{} {} {} reconcile_compute_desired_uris",
+                    "{} {} {} no_remote_playlist_yet – syncing full local contents instead of {} queued track op(s)",
                     log_run_tag(&worker_id),
                     pl_tag,
-                    log_phase_tag("RESOLVE")
+                    log_phase_tag("RESOLVE"),
+                    track_ops.len()
                 );
-                match desired_remote_uris_for_playlist(
+                track_ops.clear();
+            }
+            let has_track_ops = !track_ops.is_empty();
+            if !has_delete && ((!has_track_ops && rename_opt.is_none()) || force_full_sync) {
+                let (desired, failed) = compute_reconcile_desired(
                     cfg,
                     playlist_name,
                     provider.clone(),
                     &db_pool,
                     trust_cache,
+                    &worker_id,
+                    &pl_tag,
                 )
-                .await
-                {
-                    Ok((desired, local_track_count)) => {
-                        log::info!(
-                            "{} {} {} reconcile_desired_uris_computed count={} local_track_count={}",
-                            log_run_tag(&worker_id),
-                            pl_tag,
-                            log_phase_tag("RESOLVE"),
-                            desired.len(),
-                            local_track_count
-                        );
-                        if !desired.is_empty() || local_track_count == 0 {
-                            // Either we have URIs to sync, or the local playlist is
-                            // genuinely empty (local_track_count == 0) and the remote
-                            // should be cleared to match.
-                            reconcile_desired = Some(desired);
-                        } else {
-                            // local_track_count > 0 but no URIs resolved — all lookups
-                            // failed.  Do not wipe the remote in this case.
-                            log::warn!(
-                                "{} {} {} reconcile_all_lookups_failed local_tracks={} – remote playlist left unchanged",
-                                log_run_tag(&worker_id),
-                                pl_tag,
-                                log_phase_tag("RESOLVE"),
-                                local_track_count
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "{} {} {} reconcile_compute_desired_uris_failed error={}",
-                            log_run_tag(&worker_id),
-                            pl_tag,
-                            log_phase_tag("RESOLVE"),
-                            e
-                        );
-                    }
+                .await;
+                reconcile_desired = desired;
+                if failed {
+                    failed_providers.insert(provider_name.clone());
                 }
             }
 
@@ -1580,6 +1621,7 @@ pub async fn run_worker_once(
                                             new_id
                                         );
                                         remote_id = new_id;
+                                        replaced_remote = true;
                                     }
                                     Err(e) => {
                                         log::error!(
@@ -1668,6 +1710,28 @@ pub async fn run_worker_once(
                     }
                 }
             } // end else !trust_cache
+
+            // The stored remote playlist was gone and has just been replaced by
+            // a new (or adopted) one: sync the full local contents into it.
+            if replaced_remote && !has_delete {
+                track_ops.clear();
+                if reconcile_desired.is_none() {
+                    let (desired, failed) = compute_reconcile_desired(
+                        cfg,
+                        playlist_name,
+                        provider.clone(),
+                        &db_pool,
+                        trust_cache,
+                        &worker_id,
+                        &pl_tag,
+                    )
+                    .await;
+                    reconcile_desired = desired;
+                    if failed {
+                        failed_providers.insert(provider_name.clone());
+                    }
+                }
+            }
 
             // If there was no explicit rename event for this playlist, still
             // ensure that the remote playlist's display name matches what we

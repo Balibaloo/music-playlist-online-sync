@@ -5,6 +5,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 /// A thread-safe connection pool backed by r2d2 + rusqlite.
+/// How long a connection waits on a locked database before giving up.
+const DB_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub type DbPool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
 
 /// Create a connection pool for the given database path.
@@ -12,7 +15,11 @@ pub type DbPool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
 /// `spawn_blocking` tasks can check out a connection without opening a new one
 /// every time.
 pub fn create_pool(path: &Path) -> Result<DbPool> {
-    let manager = r2d2_sqlite::SqliteConnectionManager::file(path);
+    // Wait for a competing reader/writer instead of failing with
+    // "database is locked": the watcher, worker and reconcile all share
+    // this file, and a dropped write means a lost sync event.
+    let manager = r2d2_sqlite::SqliteConnectionManager::file(path)
+        .with_init(|c| c.busy_timeout(DB_BUSY_TIMEOUT));
     let pool = r2d2::Pool::builder()
         .max_size(4)
         .build(manager)
@@ -29,6 +36,7 @@ pub fn create_pool(path: &Path) -> Result<DbPool> {
 
 pub fn open_or_create(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
+    conn.busy_timeout(DB_BUSY_TIMEOUT)?;
     run_migrations(&conn)?;
     Ok(conn)
 }
@@ -193,6 +201,21 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             }
         }
     }
+
+    // Packaged installs may carry a schema.sql that predates playlist_cache
+    // (or none at all), in which case the re-apply above creates nothing and
+    // every reconcile fails with "no such table: playlist_cache".
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS playlist_cache ( \
+           playlist_name TEXT NOT NULL, \
+           provider_name TEXT NOT NULL DEFAULT '', \
+           file_mtime INTEGER NOT NULL, \
+           file_size INTEGER NOT NULL, \
+           file_hash TEXT NOT NULL, \
+           uris TEXT NOT NULL, \
+           PRIMARY KEY (playlist_name, provider_name) \
+         );",
+    );
 
     Ok(())
 }

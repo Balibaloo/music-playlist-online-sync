@@ -66,16 +66,48 @@ async fn ensure_playlist_for(
     let pool = db_pool.clone();
     let prov = provider_name.to_string();
     let pl = playlist_name.to_string();
-    let exclude = tokio::task::spawn_blocking(
+    let mut exclude = tokio::task::spawn_blocking(
         move || -> Result<std::collections::HashSet<String>, anyhow::Error> {
             let conn = pool.get()?;
-            Ok(db::remote_ids_mapped_elsewhere(&conn, &prov, &pl)?)
+            db::remote_ids_mapped_elsewhere(&conn, &prov, &pl)
         },
     )
     .await??;
-    provider
-        .ensure_playlist_excluding(display_name, "", &exclude)
-        .await
+
+    // Reading the exclusion set and persisting the mapping are separate
+    // steps, and two same-named folders are guarded by different playlist
+    // locks.  Claim the id atomically; if another folder took it in between,
+    // exclude it and look again.
+    for _ in 0..5 {
+        let id = provider
+            .ensure_playlist_excluding(display_name, "", &exclude)
+            .await?;
+        let claimed = tokio::task::spawn_blocking({
+            let pool = db_pool.clone();
+            let prov = provider_name.to_string();
+            let pl = playlist_name.to_string();
+            let id = id.clone();
+            move || -> Result<bool, anyhow::Error> {
+                let mut conn = pool.get()?;
+                db::claim_remote_id(&mut conn, &prov, &pl, &id)
+            }
+        })
+        .await??;
+        if claimed {
+            return Ok(id);
+        }
+        log::warn!(
+            "ensure_playlist_for: remote id {} was claimed by another local playlist while resolving {:?}; retrying",
+            id,
+            playlist_name
+        );
+        exclude.insert(id);
+    }
+    Err(anyhow::anyhow!(
+        "could not claim a remote playlist for {:?} on {}",
+        playlist_name,
+        provider_name
+    ))
 }
 
 /// True when `remote_id` is also mapped to another local playlist of this

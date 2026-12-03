@@ -102,3 +102,22 @@ async fn ensure_playlist_does_not_adopt_an_id_owned_by_another_folder() {
         .unwrap();
     assert_eq!(id, "new-2");
 }
+
+#[test]
+fn claim_remote_id_is_exclusive_per_provider() {
+    let td = tempdir().unwrap();
+    let mut conn = Connection::open(td.path().join("t.db")).unwrap();
+    db::run_migrations(&conn).unwrap();
+
+    assert!(db::claim_remote_id(&mut conn, "tidal", "A/Same", "id-1").unwrap());
+    // A second folder cannot take the same id...
+    assert!(!db::claim_remote_id(&mut conn, "tidal", "B/Same", "id-1").unwrap());
+    assert_eq!(
+        db::get_remote_playlist_id(&conn, "tidal", "B/Same").unwrap(),
+        None
+    );
+    // ...but the owner can re-claim it, and another provider is independent.
+    assert!(db::claim_remote_id(&mut conn, "tidal", "A/Same", "id-1").unwrap());
+    assert!(db::claim_remote_id(&mut conn, "spotify", "B/Same", "id-1").unwrap());
+    assert!(db::claim_remote_id(&mut conn, "tidal", "B/Same", "id-2").unwrap());
+}

@@ -451,6 +451,24 @@ pub fn remote_ids_mapped_elsewhere(
     Ok(out)
 }
 
+/// Atomically map `playlist_name` to `remote_id` unless another local
+/// playlist of the same provider already holds that id.  Returns whether the
+/// claim succeeded.
+pub fn claim_remote_id(
+    conn: &mut Connection,
+    provider: &str,
+    playlist_name: &str,
+    remote_id: &str,
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if remote_ids_mapped_elsewhere(&tx, provider, playlist_name)?.contains(remote_id) {
+        return Ok(false);
+    }
+    upsert_playlist_map(&tx, provider, playlist_name, remote_id)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// True when `remote_id` is mapped to more than one local playlist for
 /// `provider` and `playlist_name` is not the earliest of them. The earliest
 /// mapping keeps the remote playlist; later ones must get their own.

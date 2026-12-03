@@ -16,7 +16,7 @@ fn spotify_add_tracks_rate_limited_returns_rate_limited_error() {
 
     // mock playlist add endpoint to return 429 with retry-after
     let _m_add = server
-        .mock("POST", "/playlists/mock_playlist_id/tracks")
+        .mock("POST", "/playlists/mock_playlist_id/items")
         .with_status(429)
         .with_header("retry-after", "3")
         .with_header("content-type", "application/json")

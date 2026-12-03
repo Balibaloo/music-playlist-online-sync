@@ -60,6 +60,8 @@ pub async fn run_spotify_auth(cfg: &Config) -> Result<()> {
         "playlist-modify-private",
         "playlist-modify-public",
         "playlist-read-private",
+        // needed by DELETE /me/library (removing a playlist)
+        "user-library-modify",
         "user-read-private",
         "user-read-email",
     ];

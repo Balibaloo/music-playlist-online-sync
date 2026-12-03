@@ -102,7 +102,6 @@ pub struct SpotifyProvider {
     db_path: std::path::PathBuf,
     config: crate::config::Config,
     token: tokio::sync::Mutex<Option<StoredToken>>,
-    user_id: tokio::sync::Mutex<Option<String>>,
     /// Cached result of `list_user_playlists()` so we only fetch the full
     /// library once per worker run instead of once per playlist.
     playlist_cache: tokio::sync::Mutex<Option<Vec<(String, String)>>>,
@@ -151,7 +150,7 @@ impl SpotifyProvider {
     async fn list_playlist_tracks_internal(&self, playlist_id: &str) -> Result<Vec<String>> {
         let mut uris = Vec::new();
         let mut next: Option<String> = Some(format!(
-            "{}/playlists/{}/tracks?fields=items(track(uri)),next&limit=100",
+            "{}/playlists/{}/items?fields=items(item(uri),track(uri)),next&limit=50",
             Self::api_base(),
             playlist_id
         ));
@@ -172,7 +171,11 @@ impl SpotifyProvider {
             let j: serde_json::Value = resp.json().await?;
             if let Some(items) = j["items"].as_array() {
                 for it in items {
-                    if let Some(uri) = it["track"]["uri"].as_str() {
+                    // Feb-2026 API: the entry is `item`; `track` is the deprecated name.
+                    if let Some(uri) = it["item"]["uri"]
+                        .as_str()
+                        .or_else(|| it["track"]["uri"].as_str())
+                    {
                         uris.push(uri.to_string());
                     }
                 }
@@ -216,13 +219,10 @@ impl SpotifyProvider {
             }
         }
 
-        let user_id = self.get_user_id().await?;
+        // GET /users/{id}/playlists was removed in the Feb-2026 Web API; the
+        // current user's playlists come from /me/playlists.
         let mut playlists = Vec::new();
-        let mut next_url = Some(format!(
-            "{}/users/{}/playlists?limit=50",
-            Self::api_base(),
-            url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect::<String>()
-        ));
+        let mut next_url = Some(format!("{}/me/playlists?limit=50", Self::api_base()));
         while let Some(url) = next_url {
             let resp = self
                 .execute_request("list_user_playlists", &RequestSpec::get(&url))
@@ -437,7 +437,6 @@ impl SpotifyProvider {
             db_path,
             config,
             token: tokio::sync::Mutex::new(None),
-            user_id: tokio::sync::Mutex::new(None),
             playlist_cache: tokio::sync::Mutex::new(None),
         }
     }
@@ -566,29 +565,6 @@ impl SpotifyProvider {
         Ok(format!("Bearer {}", st.access_token))
     }
 
-    async fn get_user_id(&self) -> Result<String> {
-        {
-            let g = self.user_id.lock().await;
-            if let Some(u) = g.as_ref() {
-                return Ok(u.clone());
-            }
-        }
-        let url = format!("{}/me", Self::api_base());
-        let resp = self
-            .execute_request("get_user_id", &RequestSpec::get(&url))
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("failed to fetch /me: {}", resp.status()));
-        }
-        let j: serde_json::Value = resp.json().await?;
-        let id = j["id"]
-            .as_str()
-            .ok_or_else(|| anyhow!("no id"))?
-            .to_string();
-        let mut g = self.user_id.lock().await;
-        *g = Some(id.clone());
-        Ok(id)
-    }
 }
 
 #[async_trait]
@@ -649,12 +625,8 @@ impl Provider for SpotifyProvider {
             }
         }
 
-        let user_id = self.get_user_id().await?;
-        let url = format!(
-            "{}/users/{}/playlists",
-            Self::api_base(),
-            url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect::<String>()
-        );
+        // POST /users/{id}/playlists was removed in the Feb-2026 Web API.
+        let url = format!("{}/me/playlists", Self::api_base());
         let body = json!({
             "name": name,
             "description": description,
@@ -695,7 +667,7 @@ impl Provider for SpotifyProvider {
     }
 
     async fn add_tracks(&self, playlist_id: &str, uris: &[String]) -> Result<()> {
-        let url = format!("{}/playlists/{}/tracks", Self::api_base(), playlist_id);
+        let url = format!("{}/playlists/{}/items", Self::api_base(), playlist_id);
         let body = json!({ "uris": uris });
         let resp = self
             .execute_request("add_tracks", &RequestSpec::post(&url).json(body))
@@ -709,9 +681,9 @@ impl Provider for SpotifyProvider {
     }
 
     async fn remove_tracks(&self, playlist_id: &str, uris: &[String]) -> Result<()> {
-        let url = format!("{}/playlists/{}/tracks", Self::api_base(), playlist_id);
-        let tracks: Vec<serde_json::Value> = uris.iter().map(|u| json!({ "uri": u })).collect();
-        let body = json!({ "tracks": tracks });
+        let url = format!("{}/playlists/{}/items", Self::api_base(), playlist_id);
+        let items: Vec<serde_json::Value> = uris.iter().map(|u| json!({ "uri": u })).collect();
+        let body = json!({ "items": items });
         let resp = self
             .execute_request("remove_tracks", &RequestSpec::delete(&url).json(body))
             .await?;
@@ -725,8 +697,14 @@ impl Provider for SpotifyProvider {
 
     async fn delete_playlist(&self, playlist_id: &str) -> Result<()> {
         // Spotify does not support hard-deleting playlists; instead, the
-        // current user "unfollows" the playlist (DELETE /playlists/{id}/followers).
-        let url = format!("{}/playlists/{}/followers", Self::api_base(), playlist_id);
+        // current user removes it from their library.  Since the Feb-2026 Web
+        // API this is DELETE /me/library?uris=spotify:playlist:{id}
+        // (DELETE /playlists/{id}/followers was removed).
+        let url = format!(
+            "{}/me/library?uris={}",
+            Self::api_base(),
+            urlencoding::encode(&format!("spotify:playlist:{}", playlist_id))
+        );
         let resp = self
             .execute_request("delete_playlist", &RequestSpec::delete(&url))
             .await?;

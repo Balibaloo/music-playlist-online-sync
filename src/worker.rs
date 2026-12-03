@@ -1480,22 +1480,11 @@ pub async fn run_worker_once(
             let mut reconcile_desired: Option<Vec<String>> = None;
             // Set when this run points the playlist at a different (new or
             // adopted) remote playlist.  Queued adds/removes are only a delta
-            // against the old remote contents, so they are dropped in favour of
-            // a full sync from the local folder.
+            // against the old remote contents, so a full sync from the local
+            // folder replaces them.
             let mut replaced_remote = false;
             let force_full_sync = !has_delete && remote_id_opt.is_none();
-            if force_full_sync && !track_ops.is_empty() {
-                log::info!(
-                    "{} {} {} no_remote_playlist_yet – syncing full local contents instead of {} queued track op(s)",
-                    log_run_tag(&worker_id),
-                    pl_tag,
-                    log_phase_tag("RESOLVE"),
-                    track_ops.len()
-                );
-                track_ops.clear();
-            }
-            let has_track_ops = !track_ops.is_empty();
-            if !has_delete && ((!has_track_ops && rename_opt.is_none()) || force_full_sync) {
+            if !has_delete && ((track_ops.is_empty() && rename_opt.is_none()) || force_full_sync) {
                 let (desired, failed) = compute_reconcile_desired(
                     cfg,
                     playlist_name,
@@ -1510,6 +1499,19 @@ pub async fn run_worker_once(
                 if failed {
                     failed_providers.insert(provider_name.clone());
                 }
+            }
+            // Only drop the queued track ops once the full contents are known.
+            // If nothing could be resolved the ops are still applied one by
+            // one, exactly as they would have been without a full sync.
+            if force_full_sync && reconcile_desired.is_some() && !track_ops.is_empty() {
+                log::info!(
+                    "{} {} {} no_remote_playlist_yet – syncing full local contents instead of {} queued track op(s)",
+                    log_run_tag(&worker_id),
+                    pl_tag,
+                    log_phase_tag("RESOLVE"),
+                    track_ops.len()
+                );
+                track_ops.clear();
             }
 
             // Compute the desired remote display name for this playlist on this provider.
@@ -1733,7 +1735,6 @@ pub async fn run_worker_once(
             // The stored remote playlist was gone and has just been replaced by
             // a new (or adopted) one: sync the full local contents into it.
             if replaced_remote && !has_delete {
-                track_ops.clear();
                 if reconcile_desired.is_none() {
                     let (desired, failed) = compute_reconcile_desired(
                         cfg,
@@ -1749,6 +1750,9 @@ pub async fn run_worker_once(
                     if failed {
                         failed_providers.insert(provider_name.clone());
                     }
+                }
+                if reconcile_desired.is_some() {
+                    track_ops.clear();
                 }
             }
 
@@ -2643,7 +2647,6 @@ pub async fn run_worker_once(
                 })
                 .await??;
             }
-
             // release lock
             active_locks.lock().unwrap().retain(|n| n != playlist_name);
             release_lock_async(&db_pool, playlist_name, &worker_id).await;

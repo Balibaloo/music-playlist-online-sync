@@ -149,10 +149,7 @@ impl TidalProvider {
             if !resp.status().is_success() {
                 // A truncated list would be cached as the complete library
                 // and make the missing playlists look deleted.
-                return Err(anyhow!(
-                    "list playlists page failed: {}",
-                    resp.status()
-                ));
+                return Err(anyhow!("list playlists page failed: {}", resp.status()));
             }
             let page: serde_json::Value = resp.json().await?;
             // relationships endpoints return only linkage objects; resolve
@@ -253,7 +250,9 @@ impl TidalProvider {
             let nm = new_name.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "tidal") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "tidal")
+                {
                     if let Some(e) = entries.iter_mut().find(|(id, _)| id == &pid) {
                         e.1 = nm.clone();
                     } else {
@@ -298,7 +297,9 @@ impl TidalProvider {
             let nm = name.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "tidal") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "tidal")
+                {
                     entries.push((id.clone(), nm.clone()));
                     crate::db::upsert_provider_playlist_list_cache(&conn, "tidal", &entries)?;
                 }
@@ -327,7 +328,11 @@ impl TidalProvider {
                     let db_path = self.db_path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let conn = rusqlite::Connection::open(&db_path)?;
-                        crate::db::upsert_provider_playlist_list_cache(&conn, "tidal", &entries_clone)
+                        crate::db::upsert_provider_playlist_list_cache(
+                            &conn,
+                            "tidal",
+                            &entries_clone,
+                        )
                     })
                     .await;
                     did_update_db = true;
@@ -340,7 +345,9 @@ impl TidalProvider {
             let pid = playlist_id.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "tidal") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "tidal")
+                {
                     let before = entries.len();
                     entries.retain(|(id, _)| id != &pid);
                     if entries.len() != before {

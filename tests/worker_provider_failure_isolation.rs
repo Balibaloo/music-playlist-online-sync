@@ -32,7 +32,9 @@ fn auth_revoked_error_detection() {
         r#"Failed to refresh token: 400 Bad Request - {"error":"invalid_grant","error_description":"Refresh token revoked"}"#
     ));
     assert!(!is_auth_revoked_error("rate_limited retry_after=Some(5)"));
-    assert!(!is_auth_revoked_error("error sending request: connection reset"));
+    assert!(!is_auth_revoked_error(
+        "error sending request: connection reset"
+    ));
 }
 
 #[tokio::test]
@@ -93,8 +95,14 @@ async fn healthy_provider_applies_events_once_while_other_provider_auth_is_dead(
             "access_token": "old", "token_type": "Bearer",
             "expires_at": now - 1000, "refresh_token": "revoked", "scope": ""
         });
-        db::save_credential_raw(&conn, "spotify", &expired.to_string(), Some("cid"), Some("sec"))
-            .unwrap();
+        db::save_credential_raw(
+            &conn,
+            "spotify",
+            &expired.to_string(),
+            Some("cid"),
+            Some("sec"),
+        )
+        .unwrap();
         let valid = json!({
             "access_token": "tidal-ok", "token_type": "Bearer",
             "expires_at": now + 3600, "refresh_token": "r", "scope": "", "user_id": 1
@@ -119,11 +127,19 @@ async fn healthy_provider_applies_events_once_while_other_provider_auth_is_dead(
     let mut conn = Connection::open(&db_path).unwrap();
     // The event is still queued (for Spotify) ...
     let pending = db::fetch_unsynced_events(&conn).unwrap();
-    assert_eq!(pending.len(), 1, "event must stay queued for the failed provider");
+    assert_eq!(
+        pending.len(),
+        1,
+        "event must stay queued for the failed provider"
+    );
     let id = pending[0].id;
     // ... but recorded as done for TIDAL only.
-    assert!(db::fetch_provider_synced_event_ids(&conn, "tidal").unwrap().contains(&id));
-    assert!(db::fetch_provider_synced_event_ids(&conn, "spotify").unwrap().is_empty());
+    assert!(db::fetch_provider_synced_event_ids(&conn, "tidal")
+        .unwrap()
+        .contains(&id));
+    assert!(db::fetch_provider_synced_event_ids(&conn, "spotify")
+        .unwrap()
+        .is_empty());
 
     // A provider-filtered run (e.g. `reconcile-playlist --provider tidal`)
     // must not mark the event globally synced on Spotify's behalf either.

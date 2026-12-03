@@ -22,7 +22,10 @@ fn mapping_helpers_identify_shared_remote_ids() {
     db::upsert_playlist_map(&conn, "spotify", "B/Same", "id-1").unwrap();
 
     let other = db::remote_ids_mapped_elsewhere(&conn, "tidal", "B/Same").unwrap();
-    assert_eq!(other, HashSet::from(["id-1".to_string(), "id-2".to_string()]));
+    assert_eq!(
+        other,
+        HashSet::from(["id-1".to_string(), "id-2".to_string()])
+    );
     let other = db::remote_ids_mapped_elsewhere(&conn, "tidal", "C/Other").unwrap();
     assert_eq!(other, HashSet::from(["id-1".to_string()]));
 
@@ -58,7 +61,10 @@ async fn ensure_playlist_does_not_adopt_an_id_owned_by_another_folder() {
     drop(conn);
 
     let create = server
-        .mock("POST", Matcher::Regex("^//?playlists\\?countryCode=US$".into()))
+        .mock(
+            "POST",
+            Matcher::Regex("^//?playlists\\?countryCode=US$".into()),
+        )
         .with_status(201)
         .with_header("content-type", "application/json")
         .with_body(json!({ "id": "new-2" }).to_string())

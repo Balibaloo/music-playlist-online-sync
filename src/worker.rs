@@ -697,7 +697,15 @@ async fn apply_in_batches(
 
                             // Recreate the playlist via ensure_playlist using the
                             // current display name, then update playlist_map.
-                            match ensure_playlist_for(provider.as_ref(), db_pool, &prov_name, playlist_name, remote_display_name).await {
+                            match ensure_playlist_for(
+                                provider.as_ref(),
+                                db_pool,
+                                &prov_name,
+                                playlist_name,
+                                remote_display_name,
+                            )
+                            .await
+                            {
                                 Ok(new_id) => {
                                     let pool = db_pool.clone();
                                     let pl = playlist_name.to_string();
@@ -980,7 +988,9 @@ pub async fn run_worker_once(
             let pool = db_pool.clone();
             let name = name.clone();
             move || -> Result<HashSet<i64>, anyhow::Error> {
-                let conn = pool.get().context("pool: load per-provider synced events")?;
+                let conn = pool
+                    .get()
+                    .context("pool: load per-provider synced events")?;
                 db::fetch_provider_synced_event_ids(&conn, &name)
             }
         })
@@ -1056,10 +1066,14 @@ pub async fn run_worker_once(
             let mut track_ops: Vec<(EventAction, Option<String>)> = Vec::new();
             for op in &collapsed {
                 match &op.action {
-                    EventAction::Rename { from, to } => rename_opt = Some((from.clone(), to.clone())),
+                    EventAction::Rename { from, to } => {
+                        rename_opt = Some((from.clone(), to.clone()))
+                    }
                     EventAction::Delete => has_delete = true,
                     EventAction::Add => track_ops.push((EventAction::Add, op.track_path.clone())),
-                    EventAction::Remove => track_ops.push((EventAction::Remove, op.track_path.clone())),
+                    EventAction::Remove => {
+                        track_ops.push((EventAction::Remove, op.track_path.clone()))
+                    }
                     _ => {}
                 }
             }
@@ -1170,7 +1184,9 @@ pub async fn run_worker_once(
                         let rid = rid.clone();
                         move || -> Result<bool, anyhow::Error> {
                             let conn = pool.get()?;
-                            Ok(db::remote_id_owned_by_other_playlist(&conn, &prov, &pl, &rid)?)
+                            Ok(db::remote_id_owned_by_other_playlist(
+                                &conn, &prov, &pl, &rid,
+                            )?)
                         }
                     })
                     .await??;
@@ -1207,8 +1223,13 @@ pub async fn run_worker_once(
                 // Never delete a remote playlist another local playlist still uses.
                 let deletable = match remote_id_opt.clone() {
                     Some(rid)
-                        if remote_id_in_use_elsewhere(&db_pool, &provider_name, playlist_name, &rid)
-                            .await? =>
+                        if remote_id_in_use_elsewhere(
+                            &db_pool,
+                            &provider_name,
+                            playlist_name,
+                            &rid,
+                        )
+                        .await? =>
                     {
                         log::warn!(
                             "{} {} {} remote_playlist_kept id={} – still mapped to another local playlist",
@@ -1398,7 +1419,15 @@ pub async fn run_worker_once(
                 rid
             } else {
                 // create via provider.ensure_playlist
-                match ensure_playlist_for(provider.as_ref(), &db_pool, &provider_name, playlist_name, &remote_display_name).await {
+                match ensure_playlist_for(
+                    provider.as_ref(),
+                    &db_pool,
+                    &provider_name,
+                    playlist_name,
+                    &remote_display_name,
+                )
+                .await
+                {
                     Ok(rid) => {
                         // persist
                         let pl = playlist_name.clone();
@@ -1413,13 +1442,13 @@ pub async fn run_worker_once(
                             Ok(())
                         })
                         .await??;
-                                log::info!(
-                                    "{} {} {} ensure_playlist_persisted id={}",
-                                    log_run_tag(&worker_id),
-                                    pl_tag,
-                                    log_phase_tag("REMOTE_ID"),
-                                    rid
-                                );
+                        log::info!(
+                            "{} {} {} ensure_playlist_persisted id={}",
+                            log_run_tag(&worker_id),
+                            pl_tag,
+                            log_phase_tag("REMOTE_ID"),
+                            rid
+                        );
                         rid
                     }
                     Err(e) => {
@@ -1466,7 +1495,15 @@ pub async fn run_worker_once(
                                     log_phase_tag("REMOTE_ID"),
                                     remote_id
                                 );
-                                match ensure_playlist_for(provider.as_ref(), &db_pool, &provider_name, playlist_name, &remote_display_name).await {
+                                match ensure_playlist_for(
+                                    provider.as_ref(),
+                                    &db_pool,
+                                    &provider_name,
+                                    playlist_name,
+                                    &remote_display_name,
+                                )
+                                .await
+                                {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -1675,7 +1712,15 @@ pub async fn run_worker_once(
                                     remote_id
                                 );
 
-                                match ensure_playlist_for(provider.as_ref(), &db_pool, &provider_name, playlist_name, &remote_display_name).await {
+                                match ensure_playlist_for(
+                                    provider.as_ref(),
+                                    &db_pool,
+                                    &provider_name,
+                                    playlist_name,
+                                    &remote_display_name,
+                                )
+                                .await
+                                {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -1845,7 +1890,15 @@ pub async fn run_worker_once(
                                     remote_id
                                 );
 
-                                match ensure_playlist_for(provider.as_ref(), &db_pool, &provider_name, playlist_name, &new_remote_name).await {
+                                match ensure_playlist_for(
+                                    provider.as_ref(),
+                                    &db_pool,
+                                    &provider_name,
+                                    playlist_name,
+                                    &new_remote_name,
+                                )
+                                .await
+                                {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -2492,7 +2545,10 @@ pub async fn run_worker_once(
                 .copied()
                 .filter(|id| {
                     excluded_providers.iter().all(|p| {
-                        provider_done.get(p).map(|d| d.contains(id)).unwrap_or(false)
+                        provider_done
+                            .get(p)
+                            .map(|d| d.contains(id))
+                            .unwrap_or(false)
                     })
                 })
                 .collect();

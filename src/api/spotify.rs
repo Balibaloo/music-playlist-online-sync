@@ -53,8 +53,8 @@ mod tests {
         prov.cache_add_entry("pl1", "My Playlist").await;
         {
             let conn = rusqlite::Connection::open(&path).expect("open db");
-            let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
-                .expect("get cache");
+            let got =
+                crate::db::get_provider_playlist_list_cache(&conn, "spotify").expect("get cache");
             assert!(got.is_none());
         }
 
@@ -68,8 +68,8 @@ mod tests {
         prov.cache_add_entry("pl1", "My Playlist").await;
         {
             let conn = rusqlite::Connection::open(&path).expect("open db");
-            let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
-                .expect("get cache");
+            let got =
+                crate::db::get_provider_playlist_list_cache(&conn, "spotify").expect("get cache");
             assert!(got.is_some());
             let entries = got.unwrap();
             assert_eq!(entries.len(), 1);
@@ -81,8 +81,8 @@ mod tests {
         prov.cache_update_name("pl1", "My Playlist Renamed").await;
         {
             let conn = rusqlite::Connection::open(&path).expect("open db");
-            let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
-                .expect("get cache");
+            let got =
+                crate::db::get_provider_playlist_list_cache(&conn, "spotify").expect("get cache");
             assert!(got.is_some());
             let entries = got.unwrap();
             assert_eq!(entries.len(), 1);
@@ -93,8 +93,8 @@ mod tests {
         prov.cache_remove_entry("pl1").await;
         {
             let conn = rusqlite::Connection::open(&path).expect("open db");
-            let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
-                .expect("get cache");
+            let got =
+                crate::db::get_provider_playlist_list_cache(&conn, "spotify").expect("get cache");
             // DB row should still exist but be an empty entries vector
             assert!(got.is_some());
             let entries = got.unwrap();
@@ -332,7 +332,9 @@ impl SpotifyProvider {
             let nm = new_name.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "spotify") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "spotify")
+                {
                     if let Some(e) = entries.iter_mut().find(|(id, _)| id == &pid) {
                         e.1 = nm.clone();
                     } else {
@@ -380,7 +382,9 @@ impl SpotifyProvider {
             let nm = name.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "spotify") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "spotify")
+                {
                     entries.push((id.clone(), nm.clone()));
                     crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
                 }
@@ -410,7 +414,11 @@ impl SpotifyProvider {
                     let db_path = self.db_path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let conn = rusqlite::Connection::open(&db_path)?;
-                        crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries_clone)
+                        crate::db::upsert_provider_playlist_list_cache(
+                            &conn,
+                            "spotify",
+                            &entries_clone,
+                        )
                     })
                     .await;
                     did_update_db = true;
@@ -423,7 +431,9 @@ impl SpotifyProvider {
             let pid = playlist_id.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "spotify") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "spotify")
+                {
                     let before = entries.len();
                     entries.retain(|(id, _)| id != &pid);
                     if entries.len() != before {
@@ -597,7 +607,6 @@ impl SpotifyProvider {
         let st = lock.as_ref().ok_or_else(|| anyhow!("no token loaded"))?;
         Ok(format!("Bearer {}", st.access_token))
     }
-
 }
 
 #[async_trait]

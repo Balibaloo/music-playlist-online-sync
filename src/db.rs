@@ -114,6 +114,13 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         [],
     );
 
+    // needs_full_sync: set when a playlist is pointed at a new remote playlist
+    // and cleared once the full local contents have been synced into it.
+    let _ = conn.execute(
+        "ALTER TABLE playlist_map ADD COLUMN needs_full_sync INTEGER NOT NULL DEFAULT 0;",
+        [],
+    );
+
     // Ensure the remote_playlist_contents_cache table exists.  It may be
     // absent in databases created before this feature was added.
     let _ = conn.execute_batch(
@@ -485,9 +492,58 @@ pub fn claim_remote_id(
     if remote_ids_mapped_elsewhere(&tx, provider, playlist_name)?.contains(remote_id) {
         return Ok(false);
     }
+    let key = playlist_map_key(provider, playlist_name);
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT remote_id FROM playlist_map WHERE playlist_name = ?1",
+            params![key],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
     upsert_playlist_map(&tx, provider, playlist_name, remote_id)?;
+    if previous.as_deref() != Some(remote_id) {
+        // A different remote playlist: its contents are unknown, so the
+        // local folder has to be synced into it in full.  Persisted so the
+        // requirement survives a run that fails before finishing.
+        tx.execute(
+            "UPDATE playlist_map SET needs_full_sync = 1 WHERE playlist_name = ?1",
+            params![key],
+        )?;
+    }
     tx.commit()?;
     Ok(true)
+}
+
+/// Whether a full local-to-remote sync is still owed for this playlist.
+pub fn playlist_needs_full_sync(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<bool> {
+    let key = playlist_map_key(provider, playlist_name);
+    let v: Option<i64> = conn
+        .query_row(
+            "SELECT needs_full_sync FROM playlist_map WHERE playlist_name = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(v.unwrap_or(0) != 0)
+}
+
+/// Mark the owed full sync as done.
+pub fn clear_playlist_needs_full_sync(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<()> {
+    let key = playlist_map_key(provider, playlist_name);
+    conn.execute(
+        "UPDATE playlist_map SET needs_full_sync = 0 WHERE playlist_name = ?1",
+        params![key],
+    )?;
+    Ok(())
 }
 
 /// True when `remote_id` is mapped to more than one local playlist for

@@ -121,3 +121,29 @@ fn claim_remote_id_is_exclusive_per_provider() {
     assert!(db::claim_remote_id(&mut conn, "spotify", "B/Same", "id-1").unwrap());
     assert!(db::claim_remote_id(&mut conn, "tidal", "B/Same", "id-2").unwrap());
 }
+
+#[test]
+fn a_new_remote_id_owes_a_full_sync_until_cleared() {
+    let td = tempdir().unwrap();
+    let mut conn = Connection::open(td.path().join("t.db")).unwrap();
+    db::run_migrations(&conn).unwrap();
+
+    // No mapping at all: nothing recorded yet.
+    assert!(!db::playlist_needs_full_sync(&conn, "tidal", "A/Same").unwrap());
+
+    // First claim points the folder at a remote playlist of unknown contents.
+    assert!(db::claim_remote_id(&mut conn, "tidal", "A/Same", "id-1").unwrap());
+    assert!(db::playlist_needs_full_sync(&conn, "tidal", "A/Same").unwrap());
+
+    // The requirement survives until the sync succeeds...
+    assert!(db::claim_remote_id(&mut conn, "tidal", "A/Same", "id-1").unwrap());
+    assert!(db::playlist_needs_full_sync(&conn, "tidal", "A/Same").unwrap());
+    db::clear_playlist_needs_full_sync(&conn, "tidal", "A/Same").unwrap();
+    assert!(!db::playlist_needs_full_sync(&conn, "tidal", "A/Same").unwrap());
+
+    // ...re-claiming the same id does not bring it back, a replacement does.
+    assert!(db::claim_remote_id(&mut conn, "tidal", "A/Same", "id-1").unwrap());
+    assert!(!db::playlist_needs_full_sync(&conn, "tidal", "A/Same").unwrap());
+    assert!(db::claim_remote_id(&mut conn, "tidal", "A/Same", "id-9").unwrap());
+    assert!(db::playlist_needs_full_sync(&conn, "tidal", "A/Same").unwrap());
+}

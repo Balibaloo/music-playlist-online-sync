@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS playlist_map (
   remote_id TEXT,
   remote_snapshot_id TEXT,
   last_synced_at INTEGER,
-  remote_display_name TEXT
+  remote_display_name TEXT,
+  needs_full_sync INTEGER NOT NULL DEFAULT 0
 );
 
 -- track cache

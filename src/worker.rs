@@ -1489,7 +1489,20 @@ pub async fn run_worker_once(
                 .as_ref()
                 .map(|(_, to)| to.as_str())
                 .unwrap_or(playlist_name);
-            let force_full_sync = !has_delete && remote_id_opt.is_none();
+            // A full sync is owed when there is no remote playlist yet, or when
+            // an earlier run mapped a new one and failed before filling it
+            // (the requirement is persisted so it survives that failure).
+            let full_sync_owed = tokio::task::spawn_blocking({
+                let pool = db_pool.clone();
+                let pl = playlist_name.clone();
+                let prov = provider_name.clone();
+                move || -> Result<bool, anyhow::Error> {
+                    let conn = pool.get()?;
+                    db::playlist_needs_full_sync(&conn, &prov, &pl)
+                }
+            })
+            .await??;
+            let force_full_sync = !has_delete && (remote_id_opt.is_none() || full_sync_owed);
             if !has_delete && ((track_ops.is_empty() && rename_opt.is_none()) || force_full_sync) {
                 let (desired, failed) = compute_reconcile_desired(
                     cfg,
@@ -1511,7 +1524,7 @@ pub async fn run_worker_once(
             // one, exactly as they would have been without a full sync.
             if force_full_sync && reconcile_desired.is_some() && !track_ops.is_empty() {
                 log::info!(
-                    "{} {} {} no_remote_playlist_yet – syncing full local contents instead of {} queued track op(s)",
+                    "{} {} {} full_sync_owed – syncing full local contents instead of {} queued track op(s)",
                     log_run_tag(&worker_id),
                     pl_tag,
                     log_phase_tag("RESOLVE"),
@@ -2653,6 +2666,25 @@ pub async fn run_worker_once(
                 })
                 .await??;
             }
+            // The remote playlist now matches the local folder: a full sync is
+            // no longer owed.  (After a rename the mapping row has moved to
+            // the new key, so clear both.)
+            if !failed_providers.contains(provider_name) && !has_delete {
+                tokio::task::spawn_blocking({
+                    let pool = db_pool.clone();
+                    let prov = provider_name.clone();
+                    let names = vec![playlist_name.clone(), local_playlist_name.to_string()];
+                    move || -> Result<(), anyhow::Error> {
+                        let conn = pool.get()?;
+                        for n in &names {
+                            db::clear_playlist_needs_full_sync(&conn, &prov, n)?;
+                        }
+                        Ok(())
+                    }
+                })
+                .await??;
+            }
+
             // release lock
             active_locks.lock().unwrap().retain(|n| n != playlist_name);
             release_lock_async(&db_pool, playlist_name, &worker_id).await;

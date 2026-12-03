@@ -766,6 +766,14 @@ impl Provider for SpotifyProvider {
         let resp = self
             .execute_request("delete_playlist", &RequestSpec::delete(&url))
             .await?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            // Tokens issued before `user-library-modify` was requested cannot
+            // use this endpoint, and refreshing does not add a scope.
+            return Err(anyhow!(
+                "delete playlist failed: 403 Forbidden (the stored Spotify token probably lacks the \
+                 user-library-modify scope; run `auth spotify` to re-authorize)"
+            ));
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("delete playlist failed: {}", resp.status()));
         }

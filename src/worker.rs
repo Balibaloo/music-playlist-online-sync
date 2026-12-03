@@ -1349,6 +1349,7 @@ pub async fn run_worker_once(
                     }
                     other => other,
                 };
+                let mut delete_ok = true;
                 if let Some(remote_id) = deletable {
                     let mut attempt = 0u32;
                     loop {
@@ -1375,6 +1376,9 @@ pub async fn run_worker_once(
                                         attempt,
                                         e
                                     );
+                                    // "Already gone" is success; anything else keeps
+                                    // the mapping and the event for a retry.
+                                    delete_ok = format!("{}", e).contains("404");
                                     break;
                                 } else {
                                     log::warn!(
@@ -1409,7 +1413,17 @@ pub async fn run_worker_once(
                     );
                 }
 
-                // Remove local playlist_map entry regardless of whether remote deletion succeeded
+                if !delete_ok {
+                    // e.g. a Spotify token issued before `user-library-modify`
+                    // was requested: dropping the mapping now would orphan the
+                    // remote playlist for good.
+                    active_locks.lock().unwrap().retain(|n| n != playlist_name);
+                    release_lock_async(&db_pool, playlist_name, &worker_id).await;
+                    failed_providers.insert(provider_name.clone());
+                    continue;
+                }
+
+                // Remote playlist is gone (or there was none): drop the local mapping.
                 let pl = playlist_name.clone();
                 let pool = db_pool.clone();
                 let prov = provider_name.clone();

@@ -2063,6 +2063,7 @@ pub async fn run_worker_once(
                                     attempt,
                                     e
                                 );
+                                failed_providers.insert(provider_name.clone());
                                 break;
                             } else {
                                 log::warn!(
@@ -2167,6 +2168,7 @@ pub async fn run_worker_once(
                                 log_phase_tag("RECONCILE"),
                                 e
                             );
+                            failed_providers.insert(provider_name.clone());
                             None
                         }
                     }

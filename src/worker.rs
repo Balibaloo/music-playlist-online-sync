@@ -246,7 +246,13 @@ pub async fn desired_remote_uris_for_playlist(
     let playlist_path = folder.join(playlist_file_name);
 
     if !playlist_path.exists() {
-        return Ok((Vec::new(), 0));
+        // Not the same as an empty playlist: reporting "no tracks" here would
+        // make the caller clear the remote playlist.  Fail so the events stay
+        // queued until the watcher/reconcile has written the file.
+        return Err(anyhow::anyhow!(
+            "local playlist file {:?} does not exist",
+            playlist_path
+        ));
     }
 
     // compute metadata so we can consult the cache

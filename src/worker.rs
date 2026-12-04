@@ -1130,8 +1130,16 @@ pub async fn run_worker_once(
         // provider attempted (so the successful ones can be recorded).
         let mut failed_providers: HashSet<String> = HashSet::new();
         let mut provider_attempted: Vec<(String, Vec<i64>)> = Vec::new();
+        // A second playlist lock (the rename destination) taken by a provider
+        // pass.  Every exit from the pass releases the main lock itself; this
+        // one is released when the next pass starts and after the loop.
+        let mut extra_lock: Option<String> = None;
         for (provider_name, provider) in &providers {
             let pl_tag = log_playlist_tag(playlist_name, provider_name);
+            if let Some(name) = extra_lock.take() {
+                active_locks.lock().unwrap().retain(|n| n != &name);
+                release_lock_async(&db_pool, &name, &worker_id).await;
+            }
 
             if dead_providers.contains(provider_name) {
                 failed_providers.insert(provider_name.clone());
@@ -1301,6 +1309,37 @@ pub async fn run_worker_once(
                         }
                     })
                     .await??;
+                    if found.is_some() {
+                        // That mapping is normally guarded by the destination
+                        // key's lock.  Hold it too, so a run processing events
+                        // queued under the new name cannot change the same
+                        // remote playlist at the same time.
+                        let got = tokio::task::spawn_blocking({
+                            let pool = db_pool.clone();
+                            let to = to.clone();
+                            let wid = worker_id.clone();
+                            move || -> Result<bool, anyhow::Error> {
+                                let mut conn = pool.get()?;
+                                Ok(db::try_acquire_playlist_lock(&mut conn, &to, &wid, 600)?)
+                            }
+                        })
+                        .await??;
+                        if !got {
+                            log::info!(
+                                "{} {} {} skipped: lock on rename destination {:?} not acquired",
+                                log_run_tag(&worker_id),
+                                pl_tag,
+                                log_phase_tag("LOCK"),
+                                to
+                            );
+                            active_locks.lock().unwrap().retain(|n| n != playlist_name);
+                            release_lock_async(&db_pool, playlist_name, &worker_id).await;
+                            failed_providers.insert(provider_name.clone());
+                            continue;
+                        }
+                        active_locks.lock().unwrap().push(to.clone());
+                        extra_lock = Some(to.clone());
+                    }
                     mapping_from_rename_target = found.is_some();
                     found
                 }
@@ -2773,6 +2812,10 @@ pub async fn run_worker_once(
                 pl_tag,
                 log_phase_tag("FINALIZE"),
             );
+        }
+        if let Some(name) = extra_lock.take() {
+            active_locks.lock().unwrap().retain(|n| n != &name);
+            release_lock_async(&db_pool, &name, &worker_id).await;
         }
 
         // Mark events as synced only when ALL providers succeeded.  If any

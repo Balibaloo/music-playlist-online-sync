@@ -1283,12 +1283,37 @@ pub async fn run_worker_once(
             })
             .await??;
 
+            // A rename that was applied remotely in an earlier run has already
+            // moved the mapping to the destination key, while the rename event
+            // (still keyed by the old path) is retried because a later step
+            // failed.  That mapping is this playlist's own: reuse it instead of
+            // treating it as another folder's and creating a duplicate.
+            let mut mapping_from_rename_target = false;
+            let remote_id_opt = match (&remote_id_opt, &rename_opt) {
+                (None, Some((_, to))) => {
+                    let found = tokio::task::spawn_blocking({
+                        let pool = db_pool.clone();
+                        let to = to.clone();
+                        let prov = provider_name.clone();
+                        move || -> Result<Option<String>, anyhow::Error> {
+                            let conn = pool.get()?;
+                            db::get_remote_playlist_id(&conn, &prov, &to).map_err(|e| e.into())
+                        }
+                    })
+                    .await??;
+                    mapping_from_rename_target = found.is_some();
+                    found
+                }
+                _ => remote_id_opt,
+            };
+
             // A remote playlist must belong to exactly one local playlist. Older
             // versions adopted playlists by display name, so two folders with the
             // same name could end up mapped to one remote id and overwrite each
             // other on every reconcile. The earliest mapping keeps the id; any
             // later one drops it here and gets its own playlist below.
             let remote_id_opt = match remote_id_opt {
+                Some(rid) if mapping_from_rename_target => Some(rid),
                 Some(rid) => {
                     let owned_elsewhere = tokio::task::spawn_blocking({
                         let pool = db_pool.clone();
@@ -1502,9 +1527,11 @@ pub async fn run_worker_once(
                 let pool = db_pool.clone();
                 let pl = playlist_name.clone();
                 let prov = provider_name.clone();
+                let target = local_playlist_name.to_string();
                 move || -> Result<bool, anyhow::Error> {
                     let conn = pool.get()?;
-                    db::playlist_needs_full_sync(&conn, &prov, &pl)
+                    Ok(db::playlist_needs_full_sync(&conn, &prov, &pl)?
+                        || db::playlist_needs_full_sync(&conn, &prov, &target)?)
                 }
             })
             .await??;

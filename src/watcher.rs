@@ -494,7 +494,8 @@ pub fn run_watcher(cfg: &Config) -> anyhow::Result<()> {
     let remote_whitelist = Arc::new(compile_whitelist(Some(cfg.effective_remote_whitelist())));
 
     // Shared collection of join handles for short-lived DB-enqueue threads.
-    let enqueue_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let enqueue_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
     // Spawn debounce worker thread: writes playlists when their debounce timer elapses and enqueues
     // a generic Create event for the playlist.
@@ -645,18 +646,18 @@ pub fn run_watcher(cfg: &Config) -> anyhow::Result<()> {
                 // Fire the deferred trigger once the deadline has passed AND all
                 // in-flight debounce windows have also expired (map is empty).
                 // This prevents the worker from running mid-burst.
-                    if let Some(deadline) = deferred_trigger {
+                if let Some(deadline) = deferred_trigger {
                     let map_empty = debounce_map.lock().map(|g| g.is_empty()).unwrap_or(false);
                     if Instant::now() >= deadline && map_empty {
                         info!("Watcher: deferred trigger firing \u{2014} spawning worker --trust-cache");
-                            // Ensure outstanding enqueue threads complete before spawning.
-                            let handles = std::mem::take(&mut *enqueue_handles.lock().unwrap());
-                            for h in handles {
-                                let _ = h.join();
-                            }
-                            let _ = std::process::Command::new("music-file-playlist-online-sync")
-                                .args(["worker", "--trust-cache"]) 
-                                .spawn();
+                        // Ensure outstanding enqueue threads complete before spawning.
+                        let handles = std::mem::take(&mut *enqueue_handles.lock().unwrap());
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                        let _ = std::process::Command::new("music-file-playlist-online-sync")
+                            .args(["worker", "--trust-cache"])
+                            .spawn();
                         deferred_trigger = None;
                     }
                 }

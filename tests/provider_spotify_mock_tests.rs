@@ -52,7 +52,7 @@ fn spotify_token_refresh_and_playlist_flow() {
 
         // Mock list playlists endpoint used by ensure_playlist before create.
         let _m_list = server
-            .mock("GET", "/users/mock_user/playlists")
+            .mock("GET", "/me/playlists")
             .match_query(mockito::Matcher::UrlEncoded("limit".into(), "50".into()))
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -61,7 +61,7 @@ fn spotify_token_refresh_and_playlist_flow() {
 
         // Mock create playlist endpoint
         let _m_create = server
-            .mock("POST", "/users/mock_user/playlists")
+            .mock("POST", "/me/playlists")
             .with_status(201)
             .with_header("content-type", "application/json")
             .with_body(json!({ "id": "mock_playlist_id" }).to_string())
@@ -69,7 +69,7 @@ fn spotify_token_refresh_and_playlist_flow() {
 
         // Mock add tracks endpoint
         let _m_add = server
-            .mock("POST", "/playlists/mock_playlist_id/tracks")
+            .mock("POST", "/playlists/mock_playlist_id/items")
             .with_status(201)
             .with_header("content-type", "application/json")
             .with_body(json!({ "snapshot_id": "s1" }).to_string())
@@ -141,7 +141,7 @@ fn spotify_ensure_playlist_reuses_existing_exact_name() {
             .create();
 
         let _m_list = server
-            .mock("GET", "/users/mock_user/playlists")
+            .mock("GET", "/me/playlists")
             .match_query(mockito::Matcher::UrlEncoded("limit".into(), "50".into()))
             .with_status(200)
             .with_header("content-type", "application/json")

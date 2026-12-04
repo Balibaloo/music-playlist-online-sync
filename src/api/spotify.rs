@@ -48,14 +48,28 @@ mod tests {
             assert!(cache.is_none());
         }
 
-        // Add an entry (should write to DB without warming full cache)
+        // With no persisted list, adding must NOT create a one-entry row:
+        // it would be read back as the user's complete library.
         prov.cache_add_entry("pl1", "My Playlist").await;
-
-        // Verify DB row exists and contains the new entry
         {
             let conn = rusqlite::Connection::open(&path).expect("open db");
-            let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
-                .expect("get cache");
+            let got =
+                crate::db::get_provider_playlist_list_cache(&conn, "spotify").expect("get cache");
+            assert!(got.is_none());
+        }
+
+        // With a persisted list, entries are added to it without warming
+        // the in-memory cache.
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open db");
+            crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &[])
+                .expect("seed cache");
+        }
+        prov.cache_add_entry("pl1", "My Playlist").await;
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open db");
+            let got =
+                crate::db::get_provider_playlist_list_cache(&conn, "spotify").expect("get cache");
             assert!(got.is_some());
             let entries = got.unwrap();
             assert_eq!(entries.len(), 1);
@@ -67,8 +81,8 @@ mod tests {
         prov.cache_update_name("pl1", "My Playlist Renamed").await;
         {
             let conn = rusqlite::Connection::open(&path).expect("open db");
-            let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
-                .expect("get cache");
+            let got =
+                crate::db::get_provider_playlist_list_cache(&conn, "spotify").expect("get cache");
             assert!(got.is_some());
             let entries = got.unwrap();
             assert_eq!(entries.len(), 1);
@@ -79,8 +93,8 @@ mod tests {
         prov.cache_remove_entry("pl1").await;
         {
             let conn = rusqlite::Connection::open(&path).expect("open db");
-            let got = crate::db::get_provider_playlist_list_cache(&conn, "spotify")
-                .expect("get cache");
+            let got =
+                crate::db::get_provider_playlist_list_cache(&conn, "spotify").expect("get cache");
             // DB row should still exist but be an empty entries vector
             assert!(got.is_some());
             let entries = got.unwrap();
@@ -102,7 +116,6 @@ pub struct SpotifyProvider {
     db_path: std::path::PathBuf,
     config: crate::config::Config,
     token: tokio::sync::Mutex<Option<StoredToken>>,
-    user_id: tokio::sync::Mutex<Option<String>>,
     /// Cached result of `list_user_playlists()` so we only fetch the full
     /// library once per worker run instead of once per playlist.
     playlist_cache: tokio::sync::Mutex<Option<Vec<(String, String)>>>,
@@ -115,7 +128,14 @@ impl SpotifyProvider {
     /// local mapping still points at the old id.
     async fn playlist_is_accessible(&self, playlist_id: &str) -> Result<Option<String>> {
         // Check whether the playlist is still visible in the user's library.
-        let playlists = self.list_user_playlists().await?;
+        let mut playlists = self.list_user_playlists().await?;
+        if !playlists.iter().any(|(id, _name)| id == playlist_id) {
+            // The list may come from a stale or incomplete cache. Declaring a
+            // playlist gone makes the worker create a replacement, so confirm
+            // against a live listing first.
+            self.drop_playlist_list_cache().await?;
+            playlists = self.list_user_playlists().await?;
+        }
         let found = playlists.iter().find(|(id, _name)| id == playlist_id);
         let current_name = match found {
             Some((_id, name)) => name.clone(),
@@ -147,11 +167,29 @@ impl SpotifyProvider {
         }
         Err(anyhow!("playlist_is_accessible failed: {}", status))
     }
+    /// Drop the in-memory and persisted playlist list so the next
+    /// `list_user_playlists` call fetches from Spotify.  Fails if the
+    /// persisted row cannot be removed, because the next listing would then
+    /// silently reload the same stale data.
+    async fn drop_playlist_list_cache(&self) -> Result<()> {
+        *self.playlist_cache.lock().await = None;
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "DELETE FROM provider_playlist_list_cache WHERE provider_name = 'spotify'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await??;
+        Ok(())
+    }
     /// List all track URIs for a given Spotify playlist.
     async fn list_playlist_tracks_internal(&self, playlist_id: &str) -> Result<Vec<String>> {
         let mut uris = Vec::new();
         let mut next: Option<String> = Some(format!(
-            "{}/playlists/{}/tracks?fields=items(track(uri)),next&limit=100",
+            "{}/playlists/{}/items?fields=items(item(uri),track(uri)),next&limit=50",
             Self::api_base(),
             playlist_id
         ));
@@ -172,7 +210,11 @@ impl SpotifyProvider {
             let j: serde_json::Value = resp.json().await?;
             if let Some(items) = j["items"].as_array() {
                 for it in items {
-                    if let Some(uri) = it["track"]["uri"].as_str() {
+                    // Feb-2026 API: the entry is `item`; `track` is the deprecated name.
+                    if let Some(uri) = it["item"]["uri"]
+                        .as_str()
+                        .or_else(|| it["track"]["uri"].as_str())
+                    {
                         uris.push(uri.to_string());
                     }
                 }
@@ -216,13 +258,10 @@ impl SpotifyProvider {
             }
         }
 
-        let user_id = self.get_user_id().await?;
+        // GET /users/{id}/playlists was removed in the Feb-2026 Web API; the
+        // current user's playlists come from /me/playlists.
         let mut playlists = Vec::new();
-        let mut next_url = Some(format!(
-            "{}/users/{}/playlists?limit=50",
-            Self::api_base(),
-            url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect::<String>()
-        ));
+        let mut next_url = Some(format!("{}/me/playlists?limit=50", Self::api_base()));
         while let Some(url) = next_url {
             let resp = self
                 .execute_request("list_user_playlists", &RequestSpec::get(&url))
@@ -296,18 +335,19 @@ impl SpotifyProvider {
             let nm = new_name.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "spotify") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "spotify")
+                {
                     if let Some(e) = entries.iter_mut().find(|(id, _)| id == &pid) {
                         e.1 = nm.clone();
                     } else {
                         entries.push((pid.clone(), nm.clone()));
                     }
                     crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
-                } else {
-                    // No DB cache row: create a minimal one containing this single entry
-                    let entries = vec![(pid.clone(), nm.clone())];
-                    crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
                 }
+                // No DB cache row: leave it absent. A one-entry row would be
+                // read back as the complete library and make every other
+                // mapped playlist look deleted.
                 Ok(())
             })
             .await;
@@ -345,13 +385,13 @@ impl SpotifyProvider {
             let nm = name.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "spotify") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "spotify")
+                {
                     entries.push((id.clone(), nm.clone()));
                     crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
-                } else {
-                    let entries = vec![(id.clone(), nm.clone())];
-                    crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries)?;
                 }
+                // No DB cache row: leave it absent (see cache_update_name).
                 Ok(())
             })
             .await;
@@ -377,7 +417,11 @@ impl SpotifyProvider {
                     let db_path = self.db_path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let conn = rusqlite::Connection::open(&db_path)?;
-                        crate::db::upsert_provider_playlist_list_cache(&conn, "spotify", &entries_clone)
+                        crate::db::upsert_provider_playlist_list_cache(
+                            &conn,
+                            "spotify",
+                            &entries_clone,
+                        )
                     })
                     .await;
                     did_update_db = true;
@@ -390,7 +434,9 @@ impl SpotifyProvider {
             let pid = playlist_id.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "spotify") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "spotify")
+                {
                     let before = entries.len();
                     entries.retain(|(id, _)| id != &pid);
                     if entries.len() != before {
@@ -437,7 +483,6 @@ impl SpotifyProvider {
             db_path,
             config,
             token: tokio::sync::Mutex::new(None),
-            user_id: tokio::sync::Mutex::new(None),
             playlist_cache: tokio::sync::Mutex::new(None),
         }
     }
@@ -565,30 +610,6 @@ impl SpotifyProvider {
         let st = lock.as_ref().ok_or_else(|| anyhow!("no token loaded"))?;
         Ok(format!("Bearer {}", st.access_token))
     }
-
-    async fn get_user_id(&self) -> Result<String> {
-        {
-            let g = self.user_id.lock().await;
-            if let Some(u) = g.as_ref() {
-                return Ok(u.clone());
-            }
-        }
-        let url = format!("{}/me", Self::api_base());
-        let resp = self
-            .execute_request("get_user_id", &RequestSpec::get(&url))
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("failed to fetch /me: {}", resp.status()));
-        }
-        let j: serde_json::Value = resp.json().await?;
-        let id = j["id"]
-            .as_str()
-            .ok_or_else(|| anyhow!("no id"))?
-            .to_string();
-        let mut g = self.user_id.lock().await;
-        *g = Some(id.clone());
-        Ok(id)
-    }
 }
 
 #[async_trait]
@@ -624,13 +645,25 @@ impl Provider for SpotifyProvider {
         SpotifyProvider::is_authenticated(self)
     }
     async fn ensure_playlist(&self, name: &str, description: &str) -> Result<String> {
+        self.ensure_playlist_excluding(name, description, &std::collections::HashSet::new())
+            .await
+    }
+    async fn ensure_playlist_excluding(
+        &self,
+        name: &str,
+        description: &str,
+        exclude: &std::collections::HashSet<String>,
+    ) -> Result<String> {
         // Before creating a new playlist, check whether the user already owns
         // one with this exact name. This keeps Spotify behavior aligned with
         // TIDAL and prevents duplicates when the local mapping is missing or
         // stale but the remote playlist still exists.
         match self.list_user_playlists().await {
             Ok(playlists) => {
-                if let Some((existing_id, _)) = playlists.iter().find(|(_id, n)| n == name) {
+                if let Some((existing_id, _)) = playlists
+                    .iter()
+                    .find(|(id, n)| n == name && !exclude.contains(id))
+                {
                     log::info!(
                         "SpotifyProvider ensure_playlist: found existing playlist '{}' with id {}",
                         name,
@@ -640,21 +673,18 @@ impl Provider for SpotifyProvider {
                 }
             }
             Err(e) => {
-                // Non-fatal: if listing fails we fall through to create.
-                log::warn!(
-                    "SpotifyProvider ensure_playlist: could not list playlists to check for '{}': {}",
+                // Creating without knowing what already exists produces a
+                // duplicate on every transient listing failure; retry later.
+                return Err(anyhow!(
+                    "ensure_playlist: could not list playlists to check for '{}': {}",
                     name,
                     e
-                );
+                ));
             }
         }
 
-        let user_id = self.get_user_id().await?;
-        let url = format!(
-            "{}/users/{}/playlists",
-            Self::api_base(),
-            url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect::<String>()
-        );
+        // POST /users/{id}/playlists was removed in the Feb-2026 Web API.
+        let url = format!("{}/me/playlists", Self::api_base());
         let body = json!({
             "name": name,
             "description": description,
@@ -695,7 +725,7 @@ impl Provider for SpotifyProvider {
     }
 
     async fn add_tracks(&self, playlist_id: &str, uris: &[String]) -> Result<()> {
-        let url = format!("{}/playlists/{}/tracks", Self::api_base(), playlist_id);
+        let url = format!("{}/playlists/{}/items", Self::api_base(), playlist_id);
         let body = json!({ "uris": uris });
         let resp = self
             .execute_request("add_tracks", &RequestSpec::post(&url).json(body))
@@ -709,9 +739,9 @@ impl Provider for SpotifyProvider {
     }
 
     async fn remove_tracks(&self, playlist_id: &str, uris: &[String]) -> Result<()> {
-        let url = format!("{}/playlists/{}/tracks", Self::api_base(), playlist_id);
-        let tracks: Vec<serde_json::Value> = uris.iter().map(|u| json!({ "uri": u })).collect();
-        let body = json!({ "tracks": tracks });
+        let url = format!("{}/playlists/{}/items", Self::api_base(), playlist_id);
+        let items: Vec<serde_json::Value> = uris.iter().map(|u| json!({ "uri": u })).collect();
+        let body = json!({ "items": items });
         let resp = self
             .execute_request("remove_tracks", &RequestSpec::delete(&url).json(body))
             .await?;
@@ -725,11 +755,25 @@ impl Provider for SpotifyProvider {
 
     async fn delete_playlist(&self, playlist_id: &str) -> Result<()> {
         // Spotify does not support hard-deleting playlists; instead, the
-        // current user "unfollows" the playlist (DELETE /playlists/{id}/followers).
-        let url = format!("{}/playlists/{}/followers", Self::api_base(), playlist_id);
+        // current user removes it from their library.  Since the Feb-2026 Web
+        // API this is DELETE /me/library?uris=spotify:playlist:{id}
+        // (DELETE /playlists/{id}/followers was removed).
+        let url = format!(
+            "{}/me/library?uris={}",
+            Self::api_base(),
+            urlencoding::encode(&format!("spotify:playlist:{}", playlist_id))
+        );
         let resp = self
             .execute_request("delete_playlist", &RequestSpec::delete(&url))
             .await?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            // Tokens issued before `user-library-modify` was requested cannot
+            // use this endpoint, and refreshing does not add a scope.
+            return Err(anyhow!(
+                "delete playlist failed: 403 Forbidden (the stored Spotify token probably lacks the \
+                 user-library-modify scope; run `auth spotify` to re-authorize)"
+            ));
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("delete playlist failed: {}", resp.status()));
         }

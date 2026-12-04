@@ -194,6 +194,34 @@ pub trait Provider: Send + Sync {
     /// Ensure playlist exists (create or fetch) and return remote playlist id.
     async fn ensure_playlist(&self, name: &str, description: &str) -> Result<String>;
 
+    /// Like `ensure_playlist`, but never returns an id listed in `exclude`.
+    ///
+    /// `exclude` holds remote ids that already belong to *other* local
+    /// playlists. Display names are not unique (two folders can share a
+    /// name), so adopting an existing playlist purely by name would make two
+    /// local folders fight over one remote playlist. Implementations should
+    /// skip excluded ids when looking for an existing playlist and create a
+    /// new one if no other candidate exists.
+    ///
+    /// The default implementation cannot create a second same-named
+    /// playlist, so it fails rather than hand out an id that is in use.
+    async fn ensure_playlist_excluding(
+        &self,
+        name: &str,
+        description: &str,
+        exclude: &std::collections::HashSet<String>,
+    ) -> Result<String> {
+        let id = self.ensure_playlist(name, description).await?;
+        if exclude.contains(&id) {
+            return Err(anyhow::anyhow!(
+                "playlist '{}' resolves to id {} which already belongs to another local playlist",
+                name,
+                id
+            ));
+        }
+        Ok(id)
+    }
+
     /// Rename a playlist remote id
     async fn rename_playlist(&self, playlist_id: &str, new_name: &str) -> Result<()>;
 

@@ -5,6 +5,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 /// A thread-safe connection pool backed by r2d2 + rusqlite.
+/// How long a connection waits on a locked database before giving up.
+const DB_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub type DbPool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
 
 /// Create a connection pool for the given database path.
@@ -12,7 +15,11 @@ pub type DbPool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
 /// `spawn_blocking` tasks can check out a connection without opening a new one
 /// every time.
 pub fn create_pool(path: &Path) -> Result<DbPool> {
-    let manager = r2d2_sqlite::SqliteConnectionManager::file(path);
+    // Wait for a competing reader/writer instead of failing with
+    // "database is locked": the watcher, worker and reconcile all share
+    // this file, and a dropped write means a lost sync event.
+    let manager = r2d2_sqlite::SqliteConnectionManager::file(path)
+        .with_init(|c| c.busy_timeout(DB_BUSY_TIMEOUT));
     let pool = r2d2::Pool::builder()
         .max_size(4)
         .build(manager)
@@ -29,6 +36,7 @@ pub fn create_pool(path: &Path) -> Result<DbPool> {
 
 pub fn open_or_create(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
+    conn.busy_timeout(DB_BUSY_TIMEOUT)?;
     run_migrations(&conn)?;
     Ok(conn)
 }
@@ -106,6 +114,13 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         [],
     );
 
+    // needs_full_sync: set when a playlist is pointed at a new remote playlist
+    // and cleared once the full local contents have been synced into it.
+    let _ = conn.execute(
+        "ALTER TABLE playlist_map ADD COLUMN needs_full_sync INTEGER NOT NULL DEFAULT 0;",
+        [],
+    );
+
     // Ensure the remote_playlist_contents_cache table exists.  It may be
     // absent in databases created before this feature was added.
     let _ = conn.execute_batch(
@@ -145,6 +160,19 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
          );",
     );
 
+    // Per-provider event completion.  `event_queue.is_synced` is only set once
+    // EVERY provider has applied an event; this table records the providers
+    // that already have, so a provider that is failing (e.g. revoked token)
+    // cannot cause the healthy ones to re-apply the same adds on every run.
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS event_provider_sync ( \
+           event_id INTEGER NOT NULL, \
+           provider_name TEXT NOT NULL, \
+           synced_at INTEGER NOT NULL, \
+           PRIMARY KEY (event_id, provider_name) \
+         );",
+    );
+
     // Historically playlist_map stored bare playlist_name keys for Spotify.
     // We now uniformly prefix every key with "<provider>::".  Migrate any
     // remaining bare keys by prefixing them with "spotify::".
@@ -180,6 +208,21 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             }
         }
     }
+
+    // Packaged installs may carry a schema.sql that predates playlist_cache
+    // (or none at all), in which case the re-apply above creates nothing and
+    // every reconcile fails with "no such table: playlist_cache".
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS playlist_cache ( \
+           playlist_name TEXT NOT NULL, \
+           provider_name TEXT NOT NULL DEFAULT '', \
+           file_mtime INTEGER NOT NULL, \
+           file_size INTEGER NOT NULL, \
+           file_hash TEXT NOT NULL, \
+           uris TEXT NOT NULL, \
+           PRIMARY KEY (playlist_name, provider_name) \
+         );",
+    );
 
     Ok(())
 }
@@ -267,11 +310,18 @@ pub fn fetch_unsynced_events(conn: &Connection) -> Result<Vec<Event>> {
 /// Returns the number of rows removed.
 pub fn clear_unsynced_events(conn: &mut Connection) -> Result<usize> {
     let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM event_provider_sync WHERE event_id IN \
+         (SELECT id FROM event_queue WHERE is_synced = 0)",
+        [],
+    )?;
     let removed = tx.execute("DELETE FROM event_queue WHERE is_synced = 0", [])?;
     tx.commit()?;
     Ok(removed)
 }
 
+/// Mark events as fully synced (applied by every provider).  The per-provider
+/// bookkeeping rows are no longer needed at that point and are dropped.
 pub fn mark_events_synced(conn: &mut Connection, ids: &[i64]) -> Result<()> {
     let tx = conn.transaction()?;
     for id in ids {
@@ -279,9 +329,72 @@ pub fn mark_events_synced(conn: &mut Connection, ids: &[i64]) -> Result<()> {
             "UPDATE event_queue SET is_synced = 1 WHERE id = ?1",
             params![id],
         )?;
+        tx.execute(
+            "DELETE FROM event_provider_sync WHERE event_id = ?1",
+            params![id],
+        )?;
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Record that `provider` has applied the given events, without marking them
+/// globally synced.  Used when another provider failed in the same run.
+pub fn mark_events_synced_for_provider(
+    conn: &mut Connection,
+    provider: &str,
+    ids: &[i64],
+) -> Result<()> {
+    let now = Utc::now().timestamp();
+    let tx = conn.transaction()?;
+    for id in ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO event_provider_sync (event_id, provider_name, synced_at) \
+             VALUES (?1, ?2, ?3)",
+            params![id, provider, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Ids of still-unsynced events that `provider` has already applied.
+pub fn fetch_provider_synced_event_ids(
+    conn: &Connection,
+    provider: &str,
+) -> Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.event_id FROM event_provider_sync s \
+         JOIN event_queue q ON q.id = s.event_id \
+         WHERE s.provider_name = ?1 AND q.is_synced = 0",
+    )?;
+    let rows = stmt.query_map(params![provider], |r| r.get::<_, i64>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
+}
+
+/// Ids of the playlist's queued events that `provider` still has to apply:
+/// not globally synced and not recorded as applied by this provider.
+pub fn fetch_pending_event_ids_for_provider(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT q.id FROM event_queue q \
+         WHERE q.playlist_name = ?2 AND q.is_synced = 0 \
+           AND NOT EXISTS (SELECT 1 FROM event_provider_sync s \
+                           WHERE s.event_id = q.id AND s.provider_name = ?1)",
+    )?;
+    let rows = stmt.query_map(params![provider, playlist_name], |r| r.get::<_, i64>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
 }
 
 /// Save raw credential JSON for a provider (provider = "spotify" or "tidal")
@@ -341,6 +454,140 @@ pub fn get_remote_playlist_id(
         .query_row(params![key], |r| r.get::<_, Option<String>>(0))
         .optional()?;
     Ok(row.flatten())
+}
+
+/// Remote ids that `provider` has mapped to local playlists other than
+/// `playlist_name`. Used to stop a playlist from adopting (by display name)
+/// a remote playlist that already belongs to a different folder.
+pub fn remote_ids_mapped_elsewhere(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let key = playlist_map_key(provider, playlist_name);
+    let prefix = playlist_map_key(provider, "");
+    let mut stmt = conn.prepare(
+        "SELECT remote_id FROM playlist_map \
+         WHERE substr(playlist_name, 1, length(?1)) = ?1 AND playlist_name != ?2 \
+           AND remote_id IS NOT NULL AND remote_id != ''",
+    )?;
+    let rows = stmt.query_map(params![prefix, key], |r| r.get::<_, String>(0))?;
+    let mut out = std::collections::HashSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
+}
+
+/// Atomically map `playlist_name` to `remote_id` unless another local
+/// playlist of the same provider already holds that id.  Returns whether the
+/// claim succeeded.
+pub fn claim_remote_id(
+    conn: &mut Connection,
+    provider: &str,
+    playlist_name: &str,
+    remote_id: &str,
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if remote_ids_mapped_elsewhere(&tx, provider, playlist_name)?.contains(remote_id) {
+        return Ok(false);
+    }
+    let key = playlist_map_key(provider, playlist_name);
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT remote_id FROM playlist_map WHERE playlist_name = ?1",
+            params![key],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    upsert_playlist_map(&tx, provider, playlist_name, remote_id)?;
+    if previous.as_deref() != Some(remote_id) {
+        // A different remote playlist: its contents are unknown, so the
+        // local folder has to be synced into it in full.  Persisted so the
+        // requirement survives a run that fails before finishing.
+        tx.execute(
+            "UPDATE playlist_map SET needs_full_sync = 1 WHERE playlist_name = ?1",
+            params![key],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Whether a full local-to-remote sync is still owed for this playlist.
+pub fn playlist_needs_full_sync(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<bool> {
+    let key = playlist_map_key(provider, playlist_name);
+    let v: Option<i64> = conn
+        .query_row(
+            "SELECT needs_full_sync FROM playlist_map WHERE playlist_name = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(v.unwrap_or(0) != 0)
+}
+
+/// The remote id a playlist is currently mapped to and whether a full sync
+/// into it is still owed.  `None` when the playlist has no mapping.
+pub fn playlist_sync_state(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<Option<(String, bool)>> {
+    let key = playlist_map_key(provider, playlist_name);
+    let row: Option<(Option<String>, i64)> = conn
+        .query_row(
+            "SELECT remote_id, needs_full_sync FROM playlist_map WHERE playlist_name = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((Some(id), owed)) if !id.is_empty() => Some((id, owed != 0)),
+        _ => None,
+    })
+}
+
+/// Mark the owed full sync as done.
+pub fn clear_playlist_needs_full_sync(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<()> {
+    let key = playlist_map_key(provider, playlist_name);
+    conn.execute(
+        "UPDATE playlist_map SET needs_full_sync = 0 WHERE playlist_name = ?1",
+        params![key],
+    )?;
+    Ok(())
+}
+
+/// True when `remote_id` is mapped to more than one local playlist for
+/// `provider` and `playlist_name` is not the earliest of them. The earliest
+/// mapping keeps the remote playlist; later ones must get their own.
+pub fn remote_id_owned_by_other_playlist(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+    remote_id: &str,
+) -> Result<bool> {
+    let key = playlist_map_key(provider, playlist_name);
+    let prefix = playlist_map_key(provider, "");
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT playlist_name FROM playlist_map \
+             WHERE substr(playlist_name, 1, length(?1)) = ?1 AND remote_id = ?2 \
+             ORDER BY id LIMIT 1",
+            params![prefix, remote_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(matches!(owner, Some(o) if o != key))
 }
 
 /// Upsert playlist_map entry with remote_id, scoped by provider
@@ -462,9 +709,20 @@ pub fn migrate_playlist_map(
     to_playlist_name: &str,
 ) -> Result<()> {
     if let Some(remote_id) = get_remote_playlist_id(conn, provider, from_playlist_name)? {
+        // A full sync owed under either key is still owed after the move.
+        let owed = playlist_needs_full_sync(conn, provider, from_playlist_name)?
+            || playlist_needs_full_sync(conn, provider, to_playlist_name)?;
+        let tx = conn.unchecked_transaction()?;
         // Upsert mapping under the new logical name, then delete the old key.
-        upsert_playlist_map(conn, provider, to_playlist_name, &remote_id)?;
-        delete_playlist_map(conn, provider, from_playlist_name)?;
+        upsert_playlist_map(&tx, provider, to_playlist_name, &remote_id)?;
+        delete_playlist_map(&tx, provider, from_playlist_name)?;
+        if owed {
+            tx.execute(
+                "UPDATE playlist_map SET needs_full_sync = 1 WHERE playlist_name = ?1",
+                params![playlist_map_key(provider, to_playlist_name)],
+            )?;
+        }
+        tx.commit()?;
     }
     Ok(())
 }

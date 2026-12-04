@@ -28,6 +28,15 @@ fn log_phase_tag(phase: &str) -> String {
     format!("[PH:{:<width$}]", phase, width = PHASE_WIDTH)
 }
 
+/// True when a token error means the stored grant itself is dead (revoked or
+/// expired refresh token), i.e. retrying is pointless until the user re-runs
+/// `auth <provider>`.
+pub fn is_auth_revoked_error(msg: &str) -> bool {
+    msg.contains("invalid_grant")
+        || msg.contains("Refresh token revoked")
+        || msg.contains("no refresh token")
+}
+
 async fn mark_events_synced_async(pool: db::DbPool, ids: Vec<i64>) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -43,6 +52,145 @@ async fn mark_events_synced_async(pool: db::DbPool, ids: Vec<i64>) -> Result<()>
 
 /// Release a playlist processing lock in a background blocking task.
 /// Ignores errors so callers can use this in error-recovery paths.
+/// Compute the remote URIs the playlist should contain, from the local folder.
+///
+/// Returns `(desired, failed)`.  `desired` is `None` when nothing should be
+/// reconciled (the computation failed, or the folder has tracks but none could
+/// be resolved, in which case the remote is left alone).  `failed` is true
+/// when the computation itself errored and the provider's events must be
+/// retried rather than recorded as applied.
+async fn compute_reconcile_desired(
+    cfg: &Config,
+    playlist_name: &str,
+    provider: Arc<dyn Provider>,
+    db_pool: &db::DbPool,
+    trust_cache: bool,
+    worker_id: &str,
+    pl_tag: &str,
+) -> (Option<Vec<String>>, bool) {
+    log::info!(
+        "{} {} {} reconcile_compute_desired_uris",
+        log_run_tag(worker_id),
+        pl_tag,
+        log_phase_tag("RESOLVE")
+    );
+    match desired_remote_uris_for_playlist(cfg, playlist_name, provider, db_pool, trust_cache).await
+    {
+        Ok((desired, local_track_count)) => {
+            log::info!(
+                "{} {} {} reconcile_desired_uris_computed count={} local_track_count={}",
+                log_run_tag(worker_id),
+                pl_tag,
+                log_phase_tag("RESOLVE"),
+                desired.len(),
+                local_track_count
+            );
+            if !desired.is_empty() || local_track_count == 0 {
+                // Either we have URIs to sync, or the local playlist is
+                // genuinely empty and the remote should be cleared to match.
+                (Some(desired), false)
+            } else {
+                // Tracks exist locally but none resolved: do not wipe the remote.
+                log::warn!(
+                    "{} {} {} reconcile_all_lookups_failed local_tracks={} – remote playlist left unchanged",
+                    log_run_tag(worker_id),
+                    pl_tag,
+                    log_phase_tag("RESOLVE"),
+                    local_track_count
+                );
+                (None, false)
+            }
+        }
+        Err(e) => {
+            log::warn!(
+                "{} {} {} reconcile_compute_desired_uris_failed error={}",
+                log_run_tag(worker_id),
+                pl_tag,
+                log_phase_tag("RESOLVE"),
+                e
+            );
+            (None, true)
+        }
+    }
+}
+
+/// Find or create the remote playlist for `playlist_name`, never adopting a
+/// remote playlist that is already mapped to a different local playlist.
+/// Display names are not unique: two folders with the same name must each
+/// get their own remote playlist.
+async fn ensure_playlist_for(
+    provider: &dyn Provider,
+    db_pool: &db::DbPool,
+    provider_name: &str,
+    playlist_name: &str,
+    display_name: &str,
+) -> Result<String> {
+    let pool = db_pool.clone();
+    let prov = provider_name.to_string();
+    let pl = playlist_name.to_string();
+    let mut exclude = tokio::task::spawn_blocking(
+        move || -> Result<std::collections::HashSet<String>, anyhow::Error> {
+            let conn = pool.get()?;
+            db::remote_ids_mapped_elsewhere(&conn, &prov, &pl)
+        },
+    )
+    .await??;
+
+    // Reading the exclusion set and persisting the mapping are separate
+    // steps, and two same-named folders are guarded by different playlist
+    // locks.  Claim the id atomically; if another folder took it in between,
+    // exclude it and look again.
+    for _ in 0..5 {
+        let id = provider
+            .ensure_playlist_excluding(display_name, "", &exclude)
+            .await?;
+        let claimed = tokio::task::spawn_blocking({
+            let pool = db_pool.clone();
+            let prov = provider_name.to_string();
+            let pl = playlist_name.to_string();
+            let id = id.clone();
+            move || -> Result<bool, anyhow::Error> {
+                let mut conn = pool.get()?;
+                db::claim_remote_id(&mut conn, &prov, &pl, &id)
+            }
+        })
+        .await??;
+        if claimed {
+            return Ok(id);
+        }
+        log::warn!(
+            "ensure_playlist_for: remote id {} was claimed by another local playlist while resolving {:?}; retrying",
+            id,
+            playlist_name
+        );
+        exclude.insert(id);
+    }
+    Err(anyhow::anyhow!(
+        "could not claim a remote playlist for {:?} on {}",
+        playlist_name,
+        provider_name
+    ))
+}
+
+/// True when `remote_id` is also mapped to another local playlist of this
+/// provider (any, not only an earlier one).
+async fn remote_id_in_use_elsewhere(
+    db_pool: &db::DbPool,
+    provider_name: &str,
+    playlist_name: &str,
+    remote_id: &str,
+) -> Result<bool> {
+    let pool = db_pool.clone();
+    let prov = provider_name.to_string();
+    let pl = playlist_name.to_string();
+    let rid = remote_id.to_string();
+    tokio::task::spawn_blocking(move || -> Result<bool, anyhow::Error> {
+        let conn = pool.get()?;
+        Ok(db::remote_ids_mapped_elsewhere(&conn, &prov, &pl)?.contains(&rid))
+    })
+    .await?
+}
+
 async fn release_lock_async(pool: &db::DbPool, playlist_name: &str, worker_id: &str) {
     let pool = pool.clone();
     let pln = playlist_name.to_string();
@@ -98,7 +246,13 @@ pub async fn desired_remote_uris_for_playlist(
     let playlist_path = folder.join(playlist_file_name);
 
     if !playlist_path.exists() {
-        return Ok((Vec::new(), 0));
+        // Not the same as an empty playlist: reporting "no tracks" here would
+        // make the caller clear the remote playlist.  Fail so the events stay
+        // queued until the watcher/reconcile has written the file.
+        return Err(anyhow::anyhow!(
+            "local playlist file {:?} does not exist",
+            playlist_path
+        ));
     }
 
     // compute metadata so we can consult the cache
@@ -643,7 +797,15 @@ async fn apply_in_batches(
 
                             // Recreate the playlist via ensure_playlist using the
                             // current display name, then update playlist_map.
-                            match provider.ensure_playlist(remote_display_name, "").await {
+                            match ensure_playlist_for(
+                                provider.as_ref(),
+                                db_pool,
+                                &prov_name,
+                                playlist_name,
+                                remote_display_name,
+                            )
+                            .await
+                            {
                                 Ok(new_id) => {
                                     let pool = db_pool.clone();
                                     let pl = playlist_name.to_string();
@@ -858,8 +1020,17 @@ pub async fn run_worker_once(
     }
 
     // Apply optional provider filter (e.g. when reconciling a single playlist)
+    // Providers that are configured but excluded by the filter still have to
+    // apply every event later, so a filtered run must not mark events as
+    // globally synced on their behalf.
+    let mut excluded_providers: Vec<String> = Vec::new();
     if let Some(filter) = provider_filter {
         let filter_lc = filter.to_ascii_lowercase();
+        excluded_providers = providers
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| !name.eq_ignore_ascii_case(&filter_lc))
+            .collect();
         providers.retain(|(name, _)| name.eq_ignore_ascii_case(&filter_lc));
         if providers.is_empty() {
             anyhow::bail!(
@@ -876,8 +1047,58 @@ pub async fn run_worker_once(
 
     let remote_whitelist = compile_whitelist(Some(cfg.effective_remote_whitelist()));
 
+    use std::collections::{HashMap, HashSet};
+
+    // Providers whose stored grant is dead.  They are skipped for the whole
+    // run instead of failing (with retries) once per playlist.
+    let mut dead_providers: HashSet<String> = HashSet::new();
+    for (name, provider) in &providers {
+        if let Err(e) = provider.get_bearer().await {
+            let msg = format!("{:#}", e);
+            if is_auth_revoked_error(&msg) {
+                log::error!(
+                    "{} provider={} authorization is no longer valid ({}); skipping it this run. \
+                     Re-authorize with `auth {}` – its pending events stay queued.",
+                    log_run_tag(&worker_id),
+                    name,
+                    msg,
+                    name
+                );
+                dead_providers.insert(name.clone());
+            } else {
+                log::warn!(
+                    "{} provider={} token preflight failed: {}",
+                    log_run_tag(&worker_id),
+                    name,
+                    msg
+                );
+            }
+        }
+    }
+
+    // Events each provider has already applied in an earlier run in which
+    // another provider failed.  Those must not be applied to it again.
+    let mut provider_done: HashMap<String, HashSet<i64>> = HashMap::new();
+    for name in providers
+        .iter()
+        .map(|(name, _)| name)
+        .chain(excluded_providers.iter())
+    {
+        let done = tokio::task::spawn_blocking({
+            let pool = db_pool.clone();
+            let name = name.clone();
+            move || -> Result<HashSet<i64>, anyhow::Error> {
+                let conn = pool
+                    .get()
+                    .context("pool: load per-provider synced events")?;
+                db::fetch_provider_synced_event_ids(&conn, &name)
+            }
+        })
+        .await??;
+        provider_done.insert(name.clone(), done);
+    }
+
     // Group events per playlist_name
-    use std::collections::HashMap;
     let mut groups: HashMap<String, Vec<Event>> = HashMap::new();
     for ev in events.into_iter() {
         groups.entry(ev.playlist_name.clone()).or_default().push(ev);
@@ -903,56 +1124,33 @@ pub async fn run_worker_once(
             continue;
         }
         // Process providers sequentially (safety). Could be parallelized with locks.
-        // Collapse events and compute original IDs once (invariant across providers).
-        let collapsed = collapse_events(evs);
-        let original_ids: Vec<i64> = evs.iter().map(|ev| ev.id).collect();
-
-        let mut rename_opt: Option<(String, String)> = None;
-        let mut has_delete: bool = false;
-        let mut track_ops: Vec<(EventAction, Option<String>)> = Vec::new();
-        for op in &collapsed {
-            match &op.action {
-                EventAction::Rename { from, to } => rename_opt = Some((from.clone(), to.clone())),
-                EventAction::Delete => has_delete = true,
-                EventAction::Add => track_ops.push((EventAction::Add, op.track_path.clone())),
-                EventAction::Remove => track_ops.push((EventAction::Remove, op.track_path.clone())),
-                _ => {}
-            }
-        }
-
-        // When a folder rename is present, rewrite stale track paths so that
-        // file-based resolution (ISRC extraction, etc.) can find the files at
-        // their new location on disk.
-        if let Some((ref from_name, ref to_name)) = rename_opt {
-            let old_prefix = cfg
-                .root_folder
-                .join(from_name)
-                .to_string_lossy()
-                .to_string();
-            let new_prefix = cfg.root_folder.join(to_name).to_string_lossy().to_string();
-            for (_action, track_path_opt) in track_ops.iter_mut() {
-                if let Some(tp) = track_path_opt {
-                    if tp.starts_with(&old_prefix) {
-                        let rewritten = format!("{}{}", new_prefix, &tp[old_prefix.len()..]);
-                        log::debug!("rename_rewrite: {} -> {}", tp, rewritten);
-                        *tp = rewritten;
-                    }
-                }
-            }
-        }
-
-        let mut all_providers_ok = true;
+        let all_ids: Vec<i64> = evs.iter().map(|ev| ev.id).collect();
+        let all_evs = evs;
+        // Providers that failed for this playlist, and the event ids each
+        // provider attempted (so the successful ones can be recorded).
+        let mut failed_providers: HashSet<String> = HashSet::new();
+        let mut provider_attempted: Vec<(String, Vec<i64>)> = Vec::new();
+        // A second playlist lock (the rename destination) taken by a provider
+        // pass.  Every exit from the pass releases the main lock itself; this
+        // one is released when the next pass starts and after the loop.
+        let mut extra_lock: Option<String> = None;
         for (provider_name, provider) in &providers {
             let pl_tag = log_playlist_tag(playlist_name, provider_name);
-            log::info!(
-                "{} {} {} starting playlist processing (events={})",
-                log_run_tag(&worker_id),
-                pl_tag,
-                log_phase_tag("START"),
-                evs.len()
-            );
+            if let Some(name) = extra_lock.take() {
+                active_locks.lock().unwrap().retain(|n| n != &name);
+                release_lock_async(&db_pool, &name, &worker_id).await;
+            }
 
-            // Try acquire lock (TTL = 10 minutes default)
+            if dead_providers.contains(provider_name) {
+                failed_providers.insert(provider_name.clone());
+                continue;
+            }
+
+            // Take the playlist lock BEFORE deciding what is pending, and read
+            // the completion state from the DB while holding it.  Runs overlap
+            // (timer worker, reconcile, watcher): deciding from a snapshot taken
+            // at startup let a second run repeat adds that the first run
+            // finished while this one was waiting.
             let lock_acquired = tokio::task::spawn_blocking({
                 let pool = db_pool.clone();
                 let pl = playlist_name.clone();
@@ -971,12 +1169,92 @@ pub async fn run_worker_once(
                     pl_tag,
                     log_phase_tag("LOCK")
                 );
-                all_providers_ok = false;
+                failed_providers.insert(provider_name.clone());
                 continue;
             }
 
             // Register this lock so the Ctrl-C handler can release it if needed.
             active_locks.lock().unwrap().push(playlist_name.clone());
+
+            let still_pending = tokio::task::spawn_blocking({
+                let pool = db_pool.clone();
+                let prov = provider_name.clone();
+                let pl = playlist_name.clone();
+                move || -> Result<HashSet<i64>, anyhow::Error> {
+                    let conn = pool.get()?;
+                    db::fetch_pending_event_ids_for_provider(&conn, &prov, &pl)
+                }
+            })
+            .await??;
+            let pending: Vec<Event> = all_evs
+                .iter()
+                .filter(|ev| still_pending.contains(&ev.id))
+                .cloned()
+                .collect();
+            if pending.is_empty() {
+                log::debug!(
+                    "{} {} {} nothing pending for this provider (already applied)",
+                    log_run_tag(&worker_id),
+                    pl_tag,
+                    log_phase_tag("START")
+                );
+                active_locks.lock().unwrap().retain(|n| n != playlist_name);
+                release_lock_async(&db_pool, playlist_name, &worker_id).await;
+                continue;
+            }
+            let evs = &pending;
+
+            // Collapse only the events this provider still has to apply.
+            let collapsed = collapse_events(evs);
+            let original_ids: Vec<i64> = evs.iter().map(|ev| ev.id).collect();
+
+            let mut rename_opt: Option<(String, String)> = None;
+            let mut has_delete: bool = false;
+            let mut track_ops: Vec<(EventAction, Option<String>)> = Vec::new();
+            for op in &collapsed {
+                match &op.action {
+                    EventAction::Rename { from, to } => {
+                        rename_opt = Some((from.clone(), to.clone()))
+                    }
+                    EventAction::Delete => has_delete = true,
+                    EventAction::Add => track_ops.push((EventAction::Add, op.track_path.clone())),
+                    EventAction::Remove => {
+                        track_ops.push((EventAction::Remove, op.track_path.clone()))
+                    }
+                    _ => {}
+                }
+            }
+
+            // When a folder rename is present, rewrite stale track paths so that
+            // file-based resolution (ISRC extraction, etc.) can find the files at
+            // their new location on disk.
+            if let Some((ref from_name, ref to_name)) = rename_opt {
+                let old_prefix = cfg
+                    .root_folder
+                    .join(from_name)
+                    .to_string_lossy()
+                    .to_string();
+                let new_prefix = cfg.root_folder.join(to_name).to_string_lossy().to_string();
+                for (_action, track_path_opt) in track_ops.iter_mut() {
+                    if let Some(tp) = track_path_opt {
+                        if tp.starts_with(&old_prefix) {
+                            let rewritten = format!("{}{}", new_prefix, &tp[old_prefix.len()..]);
+                            log::debug!("rename_rewrite: {} -> {}", tp, rewritten);
+                            *tp = rewritten;
+                        }
+                    }
+                }
+            }
+
+            provider_attempted.push((provider_name.clone(), original_ids.clone()));
+
+            log::info!(
+                "{} {} {} starting playlist processing (events={})",
+                log_run_tag(&worker_id),
+                pl_tag,
+                log_phase_tag("START"),
+                evs.len()
+            );
 
             let adds = track_ops
                 .iter()
@@ -1013,10 +1291,136 @@ pub async fn run_worker_once(
             })
             .await??;
 
+            // A rename that was applied remotely in an earlier run has already
+            // moved the mapping to the destination key, while the rename event
+            // (still keyed by the old path) is retried because a later step
+            // failed.  That mapping is this playlist's own: reuse it instead of
+            // treating it as another folder's and creating a duplicate.
+            let mut mapping_from_rename_target = false;
+            let remote_id_opt = match (&remote_id_opt, &rename_opt) {
+                (None, Some((_, to))) => {
+                    let found = tokio::task::spawn_blocking({
+                        let pool = db_pool.clone();
+                        let to = to.clone();
+                        let prov = provider_name.clone();
+                        move || -> Result<Option<String>, anyhow::Error> {
+                            let conn = pool.get()?;
+                            db::get_remote_playlist_id(&conn, &prov, &to).map_err(|e| e.into())
+                        }
+                    })
+                    .await??;
+                    if found.is_some() {
+                        // That mapping is normally guarded by the destination
+                        // key's lock.  Hold it too, so a run processing events
+                        // queued under the new name cannot change the same
+                        // remote playlist at the same time.
+                        let got = tokio::task::spawn_blocking({
+                            let pool = db_pool.clone();
+                            let to = to.clone();
+                            let wid = worker_id.clone();
+                            move || -> Result<bool, anyhow::Error> {
+                                let mut conn = pool.get()?;
+                                Ok(db::try_acquire_playlist_lock(&mut conn, &to, &wid, 600)?)
+                            }
+                        })
+                        .await??;
+                        if !got {
+                            log::info!(
+                                "{} {} {} skipped: lock on rename destination {:?} not acquired",
+                                log_run_tag(&worker_id),
+                                pl_tag,
+                                log_phase_tag("LOCK"),
+                                to
+                            );
+                            active_locks.lock().unwrap().retain(|n| n != playlist_name);
+                            release_lock_async(&db_pool, playlist_name, &worker_id).await;
+                            failed_providers.insert(provider_name.clone());
+                            continue;
+                        }
+                        active_locks.lock().unwrap().push(to.clone());
+                        extra_lock = Some(to.clone());
+                    }
+                    mapping_from_rename_target = found.is_some();
+                    found
+                }
+                _ => remote_id_opt,
+            };
+
+            // A remote playlist must belong to exactly one local playlist. Older
+            // versions adopted playlists by display name, so two folders with the
+            // same name could end up mapped to one remote id and overwrite each
+            // other on every reconcile. The earliest mapping keeps the id; any
+            // later one drops it here and gets its own playlist below.
+            let remote_id_opt = match remote_id_opt {
+                Some(rid) if mapping_from_rename_target => Some(rid),
+                Some(rid) => {
+                    let owned_elsewhere = tokio::task::spawn_blocking({
+                        let pool = db_pool.clone();
+                        let pl = playlist_name.clone();
+                        let prov = provider_name.clone();
+                        let rid = rid.clone();
+                        move || -> Result<bool, anyhow::Error> {
+                            let conn = pool.get()?;
+                            Ok(db::remote_id_owned_by_other_playlist(
+                                &conn, &prov, &pl, &rid,
+                            )?)
+                        }
+                    })
+                    .await??;
+                    if owned_elsewhere {
+                        log::warn!(
+                            "{} {} {} remote_id_shared_with_other_playlist id={} – detaching; this playlist gets its own",
+                            log_run_tag(&worker_id),
+                            pl_tag,
+                            log_phase_tag("REMOTE_ID"),
+                            rid
+                        );
+                        tokio::task::spawn_blocking({
+                            let pool = db_pool.clone();
+                            let pl = playlist_name.clone();
+                            let prov = provider_name.clone();
+                            move || -> Result<(), anyhow::Error> {
+                                let conn = pool.get()?;
+                                db::delete_playlist_map(&conn, &prov, &pl)?;
+                                Ok(())
+                            }
+                        })
+                        .await??;
+                        None
+                    } else {
+                        Some(rid)
+                    }
+                }
+                None => None,
+            };
+
             // If this playlist is being deleted, attempt to delete remotely and clean up local state,
             // then skip any add/remove operations.
             if has_delete {
-                if let Some(remote_id) = remote_id_opt.clone() {
+                // Never delete a remote playlist another local playlist still uses.
+                let deletable = match remote_id_opt.clone() {
+                    Some(rid)
+                        if remote_id_in_use_elsewhere(
+                            &db_pool,
+                            &provider_name,
+                            playlist_name,
+                            &rid,
+                        )
+                        .await? =>
+                    {
+                        log::warn!(
+                            "{} {} {} remote_playlist_kept id={} – still mapped to another local playlist",
+                            log_run_tag(&worker_id),
+                            pl_tag,
+                            log_phase_tag("DELETE"),
+                            rid
+                        );
+                        None
+                    }
+                    other => other,
+                };
+                let mut delete_ok = true;
+                if let Some(remote_id) = deletable {
                     let mut attempt = 0u32;
                     loop {
                         attempt += 1;
@@ -1042,6 +1446,9 @@ pub async fn run_worker_once(
                                         attempt,
                                         e
                                     );
+                                    // "Already gone" is success; anything else keeps
+                                    // the mapping and the event for a retry.
+                                    delete_ok = format!("{}", e).contains("404");
                                     break;
                                 } else {
                                     log::warn!(
@@ -1076,7 +1483,17 @@ pub async fn run_worker_once(
                     );
                 }
 
-                // Remove local playlist_map entry regardless of whether remote deletion succeeded
+                if !delete_ok {
+                    // e.g. a Spotify token issued before `user-library-modify`
+                    // was requested: dropping the mapping now would orphan the
+                    // remote playlist for good.
+                    active_locks.lock().unwrap().retain(|n| n != playlist_name);
+                    release_lock_async(&db_pool, playlist_name, &worker_id).await;
+                    failed_providers.insert(provider_name.clone());
+                    continue;
+                }
+
+                // Remote playlist is gone (or there was none): drop the local mapping.
                 let pl = playlist_name.clone();
                 let pool = db_pool.clone();
                 let prov = provider_name.clone();
@@ -1087,13 +1504,18 @@ pub async fn run_worker_once(
                 })
                 .await??;
 
-                // Mark original events as synced (so they don't get retried forever)
+                // Record the delete as applied for THIS provider only.  Marking
+                // it globally synced here would hide it from the providers still
+                // to come in this loop (and from failed or filtered-out ones),
+                // whose remote playlists would then never be deleted.  The
+                // all-provider completion logic below marks it globally synced.
                 let ids_clone = original_ids.clone();
                 let pool = db_pool.clone();
+                let prov = provider_name.clone();
                 tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                     let mut conn = pool.get()?;
                     if !ids_clone.is_empty() {
-                        db::mark_events_synced(&mut conn, &ids_clone)?;
+                        db::mark_events_synced_for_provider(&mut conn, &prov, &ids_clone)?;
                     }
                     Ok(())
                 })
@@ -1126,59 +1548,67 @@ pub async fn run_worker_once(
             // computation because it's the only way we can detect an out‑of‑sync
             // playlist.
             let mut reconcile_desired: Option<Vec<String>> = None;
-            let has_track_ops = !track_ops.is_empty();
-            if !has_delete && !has_track_ops && rename_opt.is_none() {
-                log::info!(
-                    "{} {} {} reconcile_compute_desired_uris",
-                    log_run_tag(&worker_id),
-                    pl_tag,
-                    log_phase_tag("RESOLVE")
-                );
-                match desired_remote_uris_for_playlist(
+            // Set when this run points the playlist at a different (new or
+            // adopted) remote playlist.  Queued adds/removes are only a delta
+            // against the old remote contents, so a full sync from the local
+            // folder replaces them.
+            let mut replaced_remote = false;
+            // The remote id that has been reconciled against the full local
+            // contents in this run (or for which nothing local is resolvable).
+            // A playlist replaced after that point has not had a full sync.
+            let mut full_sync_done_for: Option<String> = None;
+            let mut nothing_resolvable = false;
+            // During a folder rename the queue key is still the old path, whose
+            // folder no longer exists; the local contents live under the new one.
+            let local_playlist_name: &str = rename_opt
+                .as_ref()
+                .map(|(_, to)| to.as_str())
+                .unwrap_or(playlist_name);
+            // A full sync is owed when there is no remote playlist yet, or when
+            // an earlier run mapped a new one and failed before filling it
+            // (the requirement is persisted so it survives that failure).
+            let full_sync_owed = tokio::task::spawn_blocking({
+                let pool = db_pool.clone();
+                let pl = playlist_name.clone();
+                let prov = provider_name.clone();
+                let target = local_playlist_name.to_string();
+                move || -> Result<bool, anyhow::Error> {
+                    let conn = pool.get()?;
+                    Ok(db::playlist_needs_full_sync(&conn, &prov, &pl)?
+                        || db::playlist_needs_full_sync(&conn, &prov, &target)?)
+                }
+            })
+            .await??;
+            let force_full_sync = !has_delete && (remote_id_opt.is_none() || full_sync_owed);
+            if !has_delete && ((track_ops.is_empty() && rename_opt.is_none()) || force_full_sync) {
+                let (desired, failed) = compute_reconcile_desired(
                     cfg,
-                    playlist_name,
+                    local_playlist_name,
                     provider.clone(),
                     &db_pool,
                     trust_cache,
+                    &worker_id,
+                    &pl_tag,
                 )
-                .await
-                {
-                    Ok((desired, local_track_count)) => {
-                        log::info!(
-                            "{} {} {} reconcile_desired_uris_computed count={} local_track_count={}",
-                            log_run_tag(&worker_id),
-                            pl_tag,
-                            log_phase_tag("RESOLVE"),
-                            desired.len(),
-                            local_track_count
-                        );
-                        if !desired.is_empty() || local_track_count == 0 {
-                            // Either we have URIs to sync, or the local playlist is
-                            // genuinely empty (local_track_count == 0) and the remote
-                            // should be cleared to match.
-                            reconcile_desired = Some(desired);
-                        } else {
-                            // local_track_count > 0 but no URIs resolved — all lookups
-                            // failed.  Do not wipe the remote in this case.
-                            log::warn!(
-                                "{} {} {} reconcile_all_lookups_failed local_tracks={} – remote playlist left unchanged",
-                                log_run_tag(&worker_id),
-                                pl_tag,
-                                log_phase_tag("RESOLVE"),
-                                local_track_count
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "{} {} {} reconcile_compute_desired_uris_failed error={}",
-                            log_run_tag(&worker_id),
-                            pl_tag,
-                            log_phase_tag("RESOLVE"),
-                            e
-                        );
-                    }
+                .await;
+                nothing_resolvable = desired.is_none() && !failed;
+                reconcile_desired = desired;
+                if failed {
+                    failed_providers.insert(provider_name.clone());
                 }
+            }
+            // Only drop the queued track ops once the full contents are known.
+            // If nothing could be resolved the ops are still applied one by
+            // one, exactly as they would have been without a full sync.
+            if force_full_sync && reconcile_desired.is_some() && !track_ops.is_empty() {
+                log::info!(
+                    "{} {} {} full_sync_owed – syncing full local contents instead of {} queued track op(s)",
+                    log_run_tag(&worker_id),
+                    pl_tag,
+                    log_phase_tag("RESOLVE"),
+                    track_ops.len()
+                );
+                track_ops.clear();
             }
 
             // Compute the desired remote display name for this playlist on this provider.
@@ -1193,7 +1623,15 @@ pub async fn run_worker_once(
                 rid
             } else {
                 // create via provider.ensure_playlist
-                match provider.ensure_playlist(&remote_display_name, "").await {
+                match ensure_playlist_for(
+                    provider.as_ref(),
+                    &db_pool,
+                    &provider_name,
+                    playlist_name,
+                    &remote_display_name,
+                )
+                .await
+                {
                     Ok(rid) => {
                         // persist
                         let pl = playlist_name.clone();
@@ -1208,13 +1646,13 @@ pub async fn run_worker_once(
                             Ok(())
                         })
                         .await??;
-                                log::info!(
-                                    "{} {} {} ensure_playlist_persisted id={}",
-                                    log_run_tag(&worker_id),
-                                    pl_tag,
-                                    log_phase_tag("REMOTE_ID"),
-                                    rid
-                                );
+                        log::info!(
+                            "{} {} {} ensure_playlist_persisted id={}",
+                            log_run_tag(&worker_id),
+                            pl_tag,
+                            log_phase_tag("REMOTE_ID"),
+                            rid
+                        );
                         rid
                     }
                     Err(e) => {
@@ -1228,7 +1666,7 @@ pub async fn run_worker_once(
                         // release lock and continue
                         active_locks.lock().unwrap().retain(|n| n != playlist_name);
                         release_lock_async(&db_pool, playlist_name, &worker_id).await;
-                        all_providers_ok = false;
+                        failed_providers.insert(provider_name.clone());
                         continue;
                     }
                 }
@@ -1261,7 +1699,15 @@ pub async fn run_worker_once(
                                     log_phase_tag("REMOTE_ID"),
                                     remote_id
                                 );
-                                match provider.ensure_playlist(&remote_display_name, "").await {
+                                match ensure_playlist_for(
+                                    provider.as_ref(),
+                                    &db_pool,
+                                    &provider_name,
+                                    playlist_name,
+                                    &remote_display_name,
+                                )
+                                .await
+                                {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -1293,6 +1739,7 @@ pub async fn run_worker_once(
                                             new_id
                                         );
                                         remote_id = new_id;
+                                        replaced_remote = true;
                                     }
                                     Err(e) => {
                                         log::error!(
@@ -1307,7 +1754,7 @@ pub async fn run_worker_once(
                                         active_locks.lock().unwrap().retain(|n| n != playlist_name);
                                         release_lock_async(&db_pool, playlist_name, &worker_id)
                                             .await;
-                                        all_providers_ok = false;
+                                        failed_providers.insert(provider_name.clone());
                                         continue;
                                     }
                                 }
@@ -1381,6 +1828,31 @@ pub async fn run_worker_once(
                     }
                 }
             } // end else !trust_cache
+
+            // The stored remote playlist was gone and has just been replaced by
+            // a new (or adopted) one: sync the full local contents into it.
+            if replaced_remote && !has_delete {
+                if reconcile_desired.is_none() {
+                    let (desired, failed) = compute_reconcile_desired(
+                        cfg,
+                        local_playlist_name,
+                        provider.clone(),
+                        &db_pool,
+                        trust_cache,
+                        &worker_id,
+                        &pl_tag,
+                    )
+                    .await;
+                    nothing_resolvable = desired.is_none() && !failed;
+                    reconcile_desired = desired;
+                    if failed {
+                        failed_providers.insert(provider_name.clone());
+                    }
+                }
+                if reconcile_desired.is_some() {
+                    track_ops.clear();
+                }
+            }
 
             // If there was no explicit rename event for this playlist, still
             // ensure that the remote playlist's display name matches what we
@@ -1470,7 +1942,15 @@ pub async fn run_worker_once(
                                     remote_id
                                 );
 
-                                match provider.ensure_playlist(&remote_display_name, "").await {
+                                match ensure_playlist_for(
+                                    provider.as_ref(),
+                                    &db_pool,
+                                    &provider_name,
+                                    playlist_name,
+                                    &remote_display_name,
+                                )
+                                .await
+                                {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -1640,7 +2120,15 @@ pub async fn run_worker_once(
                                     remote_id
                                 );
 
-                                match provider.ensure_playlist(&new_remote_name, "").await {
+                                match ensure_playlist_for(
+                                    provider.as_ref(),
+                                    &db_pool,
+                                    &provider_name,
+                                    playlist_name,
+                                    &new_remote_name,
+                                )
+                                .await
+                                {
                                     Ok(new_id) => {
                                         let pool = db_pool.clone();
                                         let pl = playlist_name.clone();
@@ -1696,6 +2184,7 @@ pub async fn run_worker_once(
                                     attempt,
                                     e
                                 );
+                                failed_providers.insert(provider_name.clone());
                                 break;
                             } else {
                                 log::warn!(
@@ -1727,6 +2216,11 @@ pub async fn run_worker_once(
             // contents exactly match the local playlist when desired.
             let mut add_uris: Vec<String> = Vec::new();
             let mut remove_uris: Vec<String> = Vec::new();
+            if reconcile_desired.is_none() && nothing_resolvable {
+                // Nothing in the local folder maps to a remote track, so there
+                // is no fuller sync to perform for this remote playlist.
+                full_sync_done_for = Some(remote_id.clone());
+            }
             if let Some(desired) = reconcile_desired.take() {
                 // Fetch current remote contents: use the cache when trust_cache is
                 // set and a matching entry exists; otherwise hit the provider live
@@ -1800,6 +2294,7 @@ pub async fn run_worker_once(
                                 log_phase_tag("RECONCILE"),
                                 e
                             );
+                            failed_providers.insert(provider_name.clone());
                             None
                         }
                     }
@@ -1807,6 +2302,7 @@ pub async fn run_worker_once(
 
                 if let Some(remote_current) = remote_current_opt {
                     use std::collections::HashSet;
+                    full_sync_done_for = Some(remote_id.clone());
                     let desired_set: HashSet<String> = desired.into_iter().collect();
                     let remote_set: HashSet<String> = remote_current.into_iter().collect();
 
@@ -2179,7 +2675,7 @@ pub async fn run_worker_once(
                     log_phase_tag("BATCH_REM"),
                     e
                 );
-                all_providers_ok = false;
+                failed_providers.insert(provider_name.clone());
                 batches_ok = false;
             }
             if let Err(e) = apply_in_batches(
@@ -2202,7 +2698,7 @@ pub async fn run_worker_once(
                     log_phase_tag("BATCH_ADD"),
                     e
                 );
-                all_providers_ok = false;
+                failed_providers.insert(provider_name.clone());
                 batches_ok = false;
             }
 
@@ -2241,6 +2737,71 @@ pub async fn run_worker_once(
                 .await;
             }
 
+            // A full sync is owed for the remote playlist this folder is mapped
+            // to NOW.  If that playlist was created or swapped in after this
+            // run's reconciliation (rename recovery, a 404 in the middle of a
+            // batch), it has only received a delta: keep the events and the
+            // flag so the next run fills it.  (After a rename the mapping row
+            // has moved to the new key, so look at both.)
+            if !has_delete {
+                let names = vec![playlist_name.clone(), local_playlist_name.to_string()];
+                let state = tokio::task::spawn_blocking({
+                    let pool = db_pool.clone();
+                    let prov = provider_name.clone();
+                    let names = names.clone();
+                    move || -> Result<Option<(String, bool)>, anyhow::Error> {
+                        let conn = pool.get()?;
+                        for n in &names {
+                            if let Some(st) = db::playlist_sync_state(&conn, &prov, n)? {
+                                return Ok(Some(st));
+                            }
+                        }
+                        Ok(None)
+                    }
+                })
+                .await??;
+                if let Some((current_id, owed)) = state {
+                    if owed && full_sync_done_for.as_deref() != Some(current_id.as_str()) {
+                        log::warn!(
+                            "{} {} {} full_sync_still_owed id={} – keeping events for retry",
+                            log_run_tag(&worker_id),
+                            pl_tag,
+                            log_phase_tag("FINALIZE"),
+                            current_id
+                        );
+                        failed_providers.insert(provider_name.clone());
+                    } else if owed && !failed_providers.contains(provider_name) {
+                        tokio::task::spawn_blocking({
+                            let pool = db_pool.clone();
+                            let prov = provider_name.clone();
+                            move || -> Result<(), anyhow::Error> {
+                                let conn = pool.get()?;
+                                for n in &names {
+                                    db::clear_playlist_needs_full_sync(&conn, &prov, n)?;
+                                }
+                                Ok(())
+                            }
+                        })
+                        .await??;
+                    }
+                }
+            }
+
+            // Record this provider's completion while still holding the lock, so
+            // an overlapping run that takes the lock next sees it as done.
+            if !failed_providers.contains(provider_name) && !original_ids.is_empty() {
+                tokio::task::spawn_blocking({
+                    let pool = db_pool.clone();
+                    let prov = provider_name.clone();
+                    let ids = original_ids.clone();
+                    move || -> Result<(), anyhow::Error> {
+                        let mut conn = pool.get()?;
+                        db::mark_events_synced_for_provider(&mut conn, &prov, &ids)
+                    }
+                })
+                .await??;
+            }
+
             // release lock
             active_locks.lock().unwrap().retain(|n| n != playlist_name);
             release_lock_async(&db_pool, playlist_name, &worker_id).await;
@@ -2252,24 +2813,86 @@ pub async fn run_worker_once(
                 log_phase_tag("FINALIZE"),
             );
         }
+        if let Some(name) = extra_lock.take() {
+            active_locks.lock().unwrap().retain(|n| n != &name);
+            release_lock_async(&db_pool, &name, &worker_id).await;
+        }
 
         // Mark events as synced only when ALL providers succeeded.  If any
-        // provider failed we leave the events unsynced so the next worker
-        // cycle will retry them.
-        if all_providers_ok {
-            mark_events_synced_async(db_pool.clone(), original_ids.clone()).await?;
+        // provider failed the events stay queued for it, but the providers
+        // that did succeed are recorded so they are not asked to apply the
+        // same adds/removes again on the next cycle.
+        if failed_providers.is_empty() && excluded_providers.is_empty() {
+            mark_events_synced_async(db_pool.clone(), all_ids.clone()).await?;
             log::info!(
                 "{} events_synced count={} playlist={:?}",
                 log_run_tag(&worker_id),
-                original_ids.len(),
+                all_ids.len(),
+                playlist_name
+            );
+        } else if failed_providers.is_empty() {
+            // Provider-filtered run: everything succeeded for the selected
+            // provider(s).  Record that, and only mark globally synced the
+            // events the excluded providers had already applied themselves.
+            for (prov, ids) in provider_attempted {
+                if ids.is_empty() {
+                    continue;
+                }
+                tokio::task::spawn_blocking({
+                    let pool = db_pool.clone();
+                    move || -> Result<(), anyhow::Error> {
+                        let mut conn = pool.get()?;
+                        db::mark_events_synced_for_provider(&mut conn, &prov, &ids)
+                    }
+                })
+                .await??;
+            }
+            let fully_done: Vec<i64> = all_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    excluded_providers.iter().all(|p| {
+                        provider_done
+                            .get(p)
+                            .map(|d| d.contains(id))
+                            .unwrap_or(false)
+                    })
+                })
+                .collect();
+            let left = all_ids.len() - fully_done.len();
+            if !fully_done.is_empty() {
+                mark_events_synced_async(db_pool.clone(), fully_done).await?;
+            }
+            log::info!(
+                "{} events_synced_for_filtered_provider count={} still_pending_for_other_providers={} playlist={:?}",
+                log_run_tag(&worker_id),
+                all_ids.len(),
+                left,
                 playlist_name
             );
         } else {
+            for (prov, ids) in provider_attempted {
+                if failed_providers.contains(&prov) || ids.is_empty() {
+                    continue;
+                }
+                tokio::task::spawn_blocking({
+                    let pool = db_pool.clone();
+                    let prov = prov.clone();
+                    move || -> Result<(), anyhow::Error> {
+                        let mut conn = pool.get()?;
+                        db::mark_events_synced_for_provider(&mut conn, &prov, &ids)
+                    }
+                })
+                .await??;
+            }
+            let mut failed: Vec<&String> = failed_providers.iter().collect();
+            failed.sort();
             log::warn!(
-                "{} events_NOT_synced count={} playlist={:?} (some providers failed, will retry)",
+                "{} events_NOT_synced count={} playlist={:?} (failed providers: {:?}; will retry those only)",
                 log_run_tag(&worker_id),
-                original_ids.len(),
-                playlist_name
+                all_ids.len(),
+                playlist_name,
+                failed
             );
         }
     }
@@ -2492,7 +3115,18 @@ pub async fn purge_deleted_playlists(cfg: &Config) -> Result<()> {
         );
 
         // Delete the remote playlist if we have both a remote_id and a live provider.
-        if let Some(rid) = remote_id {
+        let shared = match remote_id {
+            Some(rid) => {
+                remote_id_in_use_elsewhere(&db_pool, provider_name, playlist_name, rid).await?
+            }
+            None => false,
+        };
+        if shared {
+            log::warn!(
+                "purge_deleted_playlists: keeping remote playlist provider={} id={:?} – still mapped to another local playlist",
+                provider_name, remote_id
+            );
+        } else if let Some(rid) = remote_id {
             match providers.get(provider_name.as_str()) {
                 Some(provider) => {
                     match provider.delete_playlist(rid).await {

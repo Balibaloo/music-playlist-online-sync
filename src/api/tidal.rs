@@ -147,7 +147,9 @@ impl TidalProvider {
                 .execute_request("list_user_playlists/page", &RequestSpec::get(&rel_url))
                 .await?;
             if !resp.status().is_success() {
-                break;
+                // A truncated list would be cached as the complete library
+                // and make the missing playlists look deleted.
+                return Err(anyhow!("list playlists page failed: {}", resp.status()));
             }
             let page: serde_json::Value = resp.json().await?;
             // relationships endpoints return only linkage objects; resolve
@@ -166,8 +168,15 @@ impl TidalProvider {
                                         &RequestSpec::get(&pl_url),
                                     )
                                     .await?;
-                                if !pl_resp.status().is_success() {
+                                if pl_resp.status() == reqwest::StatusCode::NOT_FOUND {
                                     continue;
+                                }
+                                if !pl_resp.status().is_success() {
+                                    return Err(anyhow!(
+                                        "list playlists item {} failed: {}",
+                                        id,
+                                        pl_resp.status()
+                                    ));
                                 }
                                 let pl_json: serde_json::Value = pl_resp.json().await?;
                                 let attrs = &pl_json["data"]["attributes"];
@@ -241,17 +250,19 @@ impl TidalProvider {
             let nm = new_name.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "tidal") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "tidal")
+                {
                     if let Some(e) = entries.iter_mut().find(|(id, _)| id == &pid) {
                         e.1 = nm.clone();
                     } else {
                         entries.push((pid.clone(), nm.clone()));
                     }
                     crate::db::upsert_provider_playlist_list_cache(&conn, "tidal", &entries)?;
-                } else {
-                    let entries = vec![(pid.clone(), nm.clone())];
-                    crate::db::upsert_provider_playlist_list_cache(&conn, "tidal", &entries)?;
                 }
+                // No DB cache row: leave it absent. A one-entry row would be
+                // read back as the complete library and make every other
+                // mapped playlist look deleted.
                 Ok(())
             })
             .await;
@@ -286,13 +297,15 @@ impl TidalProvider {
             let nm = name.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "tidal") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "tidal")
+                {
                     entries.push((id.clone(), nm.clone()));
                     crate::db::upsert_provider_playlist_list_cache(&conn, "tidal", &entries)?;
-                } else {
-                    let entries = vec![(id.clone(), nm.clone())];
-                    crate::db::upsert_provider_playlist_list_cache(&conn, "tidal", &entries)?;
                 }
+                // No DB cache row: leave it absent. A one-entry row would be
+                // read back as the complete library and make every other
+                // mapped playlist look deleted.
                 Ok(())
             })
             .await;
@@ -315,7 +328,11 @@ impl TidalProvider {
                     let db_path = self.db_path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let conn = rusqlite::Connection::open(&db_path)?;
-                        crate::db::upsert_provider_playlist_list_cache(&conn, "tidal", &entries_clone)
+                        crate::db::upsert_provider_playlist_list_cache(
+                            &conn,
+                            "tidal",
+                            &entries_clone,
+                        )
                     })
                     .await;
                     did_update_db = true;
@@ -328,7 +345,9 @@ impl TidalProvider {
             let pid = playlist_id.to_string();
             let res = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
                 let conn = rusqlite::Connection::open(&db_path)?;
-                if let Ok(Some(mut entries)) = crate::db::get_provider_playlist_list_cache(&conn, "tidal") {
+                if let Ok(Some(mut entries)) =
+                    crate::db::get_provider_playlist_list_cache(&conn, "tidal")
+                {
                     let before = entries.len();
                     entries.retain(|(id, _)| id != &pid);
                     if entries.len() != before {
@@ -1129,12 +1148,24 @@ impl Provider for TidalProvider {
         }
     }
     async fn ensure_playlist(&self, name: &str, description: &str) -> Result<String> {
+        self.ensure_playlist_excluding(name, description, &std::collections::HashSet::new())
+            .await
+    }
+    async fn ensure_playlist_excluding(
+        &self,
+        name: &str,
+        description: &str,
+        exclude: &std::collections::HashSet<String>,
+    ) -> Result<String> {
         // Before creating a new playlist, check whether the user already owns
         // one with this exact name.  This prevents duplicates when the cached
         // UUID becomes stale but the playlist still exists under a different id.
         match self.list_user_playlists().await {
             Ok(playlists) => {
-                if let Some((existing_id, _)) = playlists.iter().find(|(_id, n)| n == name) {
+                if let Some((existing_id, _)) = playlists
+                    .iter()
+                    .find(|(id, n)| n == name && !exclude.contains(id))
+                {
                     log::info!(
                         "TidalProvider ensure_playlist: found existing playlist '{}' with id {}",
                         name,
@@ -1144,12 +1175,13 @@ impl Provider for TidalProvider {
                 }
             }
             Err(e) => {
-                // Non-fatal: if listing fails we fall through to create.
-                log::warn!(
-                    "TidalProvider ensure_playlist: could not list playlists to check for '{}': {}",
+                // Creating without knowing what already exists produces a
+                // duplicate on every transient listing failure; retry later.
+                return Err(anyhow!(
+                    "ensure_playlist: could not list playlists to check for '{}': {}",
                     name,
                     e
-                );
+                ));
             }
         }
 

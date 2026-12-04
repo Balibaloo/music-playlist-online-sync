@@ -147,3 +147,34 @@ fn a_new_remote_id_owes_a_full_sync_until_cleared() {
     assert!(db::claim_remote_id(&mut conn, "tidal", "A/Same", "id-9").unwrap());
     assert!(db::playlist_needs_full_sync(&conn, "tidal", "A/Same").unwrap());
 }
+
+#[test]
+fn renaming_a_mapping_keeps_an_owed_full_sync() {
+    let td = tempdir().unwrap();
+    let mut conn = Connection::open(td.path().join("t.db")).unwrap();
+    db::run_migrations(&conn).unwrap();
+
+    assert!(db::claim_remote_id(&mut conn, "tidal", "Old", "id-1").unwrap());
+    assert_eq!(
+        db::playlist_sync_state(&conn, "tidal", "Old").unwrap(),
+        Some(("id-1".to_string(), true))
+    );
+
+    db::migrate_playlist_map(&conn, "tidal", "Old", "New").unwrap();
+    assert_eq!(
+        db::playlist_sync_state(&conn, "tidal", "Old").unwrap(),
+        None
+    );
+    assert_eq!(
+        db::playlist_sync_state(&conn, "tidal", "New").unwrap(),
+        Some(("id-1".to_string(), true))
+    );
+
+    // A settled mapping stays settled across a rename.
+    db::clear_playlist_needs_full_sync(&conn, "tidal", "New").unwrap();
+    db::migrate_playlist_map(&conn, "tidal", "New", "Newer").unwrap();
+    assert_eq!(
+        db::playlist_sync_state(&conn, "tidal", "Newer").unwrap(),
+        Some(("id-1".to_string(), false))
+    );
+}

@@ -532,6 +532,27 @@ pub fn playlist_needs_full_sync(
     Ok(v.unwrap_or(0) != 0)
 }
 
+/// The remote id a playlist is currently mapped to and whether a full sync
+/// into it is still owed.  `None` when the playlist has no mapping.
+pub fn playlist_sync_state(
+    conn: &Connection,
+    provider: &str,
+    playlist_name: &str,
+) -> Result<Option<(String, bool)>> {
+    let key = playlist_map_key(provider, playlist_name);
+    let row: Option<(Option<String>, i64)> = conn
+        .query_row(
+            "SELECT remote_id, needs_full_sync FROM playlist_map WHERE playlist_name = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((Some(id), owed)) if !id.is_empty() => Some((id, owed != 0)),
+        _ => None,
+    })
+}
+
 /// Mark the owed full sync as done.
 pub fn clear_playlist_needs_full_sync(
     conn: &Connection,
@@ -688,9 +709,20 @@ pub fn migrate_playlist_map(
     to_playlist_name: &str,
 ) -> Result<()> {
     if let Some(remote_id) = get_remote_playlist_id(conn, provider, from_playlist_name)? {
+        // A full sync owed under either key is still owed after the move.
+        let owed = playlist_needs_full_sync(conn, provider, from_playlist_name)?
+            || playlist_needs_full_sync(conn, provider, to_playlist_name)?;
+        let tx = conn.unchecked_transaction()?;
         // Upsert mapping under the new logical name, then delete the old key.
-        upsert_playlist_map(conn, provider, to_playlist_name, &remote_id)?;
-        delete_playlist_map(conn, provider, from_playlist_name)?;
+        upsert_playlist_map(&tx, provider, to_playlist_name, &remote_id)?;
+        delete_playlist_map(&tx, provider, from_playlist_name)?;
+        if owed {
+            tx.execute(
+                "UPDATE playlist_map SET needs_full_sync = 1 WHERE playlist_name = ?1",
+                params![playlist_map_key(provider, to_playlist_name)],
+            )?;
+        }
+        tx.commit()?;
     }
     Ok(())
 }
